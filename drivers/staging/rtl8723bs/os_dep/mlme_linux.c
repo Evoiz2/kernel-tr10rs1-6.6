@@ -49,6 +49,8 @@ void rtw_os_indicate_connect(struct adapter *adapter)
 	}
 
 	netif_carrier_on(adapter->pnetdev);
+	/* TR10RS1_WAKE_ALL_TXQ: ensure all 4 WMM TX queues are awake so EAPOL 2/4 never drops */
+	rtw_netif_wake_queue(adapter->pnetdev);
 
 	if (adapter->pid[2] != 0)
 		rtw_signal_process(adapter->pid[2], SIGALRM);
@@ -123,9 +125,11 @@ void rtw_os_indicate_disconnect(struct adapter *adapter)
 {
 	/* struct rt_pmkid_list   backupPMKIDList[ NUM_PMKID_CACHE ]; */
 
-	netif_carrier_off(adapter->pnetdev); /*  Do it first for tx broadcast pkt after disconnection issue! */
-
-	rtw_cfg80211_indicate_disconnect(adapter);
+	/* TR10RS1_SILENT_SUSPEND: suppress RTNETLINK carrier_off & nl80211 disconnect while suspending */
+	if (!adapter->mlmepriv.not_indic_disco) {
+		netif_carrier_off(adapter->pnetdev);
+		rtw_cfg80211_indicate_disconnect(adapter);
+	}
 
 	/* modify for CONFIG_IEEE80211W, none 11w also can use the same command */
 	rtw_reset_securitypriv_cmd(adapter);

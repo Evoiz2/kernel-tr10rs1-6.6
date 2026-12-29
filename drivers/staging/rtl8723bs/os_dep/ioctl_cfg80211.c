@@ -482,7 +482,7 @@ void rtw_cfg80211_indicate_disconnect(struct adapter *padapter)
 		return;
 
 	if (!padapter->mlmepriv.not_indic_disco) {
-		if (check_fwstate(&padapter->mlmepriv, _FW_LINKED)) {
+		if (check_fwstate(&padapter->mlmepriv, _FW_LINKED) || pwdev->connected) {
 			cfg80211_disconnected(padapter->pnetdev, 0,
 					      NULL, 0, true, GFP_ATOMIC);
 		} else {
@@ -1836,10 +1836,9 @@ static int cfg80211_rtw_set_power_mgmt(struct wiphy *wiphy,
 	struct adapter *padapter = rtw_netdev_priv(ndev);
 	struct rtw_wdev_priv *rtw_wdev_priv = adapter_wdev_data(padapter);
 
-	rtw_wdev_priv->power_mgmt = enabled;
-
-	if (!enabled)
-		LPS_Leave(padapter, "CFG80211_PWRMGMT");
+	/* TR10RS1_NO_CFG80211_PS: keep power_mgmt=false */
+	rtw_wdev_priv->power_mgmt = false;
+	LPS_Leave(padapter, "CFG80211_PWRMGMT");
 
 	return 0;
 }

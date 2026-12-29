@@ -449,6 +449,8 @@ void LPS_Enter(struct adapter *padapter, const char *msg)
 	int n_assoc_iface = 0;
 	char buf[32] = {0};
 
+	/* TR10RS1_NO_LPS_ENTER: disable FW LPS mode */
+	return;
 	if (hal_btcoex_IsBtControlLps(padapter))
 		return;
 

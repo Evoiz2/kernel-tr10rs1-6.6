@@ -32,12 +32,12 @@ static int rtw_scan_mode = 1;/* active, passive */
 static int rtw_adhoc_tx_pwr = 1;
 static int rtw_soft_ap;
 /* int smart_ps = 1; */
-static int rtw_power_mgnt = 1;
-static int rtw_ips_mode = IPS_NORMAL;
+static int rtw_power_mgnt = 0;
+static int rtw_ips_mode = IPS_NONE;
 module_param(rtw_ips_mode, int, 0644);
 MODULE_PARM_DESC(rtw_ips_mode, "The default IPS mode");
 
-static int rtw_smart_ps = 2;
+static int rtw_smart_ps = 0;
 
 static int rtw_check_fw_ps = 1;
 
@@ -97,7 +97,7 @@ static int rtw_ant_num = -1; /*  <0: undefined, >0: Antenna number */
 module_param(rtw_ant_num, int, 0644);
 MODULE_PARM_DESC(rtw_ant_num, "Antenna number setting");
 
-static int rtw_antdiv_cfg = 1; /*  0:OFF , 1:ON, 2:decide by Efuse config */
+static int rtw_antdiv_cfg = 0; /*  0:OFF , 1:ON, 2:decide by Efuse config */
 static int rtw_antdiv_type; /* 0:decide by efuse  1: for 88EE, 1Tx and 1RxCG are diversity.(2 Ant with SPDT), 2:  for 88EE, 1Tx and 2Rx are diversity.(2 Ant, Tx and RxCG are both on aux port, RxCS is on main port), 3: for 88EE, 1Tx and 1RxCG are fixed.(1Ant, Tx and RxCG are both on aux port) */
 
 
@@ -148,7 +148,7 @@ module_param(rtw_antdiv_type, int, 0644);
 
 module_param(rtw_hw_wps_pbc, int, 0644);
 
-static uint rtw_max_roaming_times = 2;
+static uint rtw_max_roaming_times = 0;
 module_param(rtw_max_roaming_times, uint, 0644);
 MODULE_PARM_DESC(rtw_max_roaming_times, "The max roaming times to try");
 
@@ -1070,12 +1070,9 @@ static int rtw_suspend_free_assoc_resource(struct adapter *padapter)
 {
 	struct mlme_priv *pmlmepriv = &padapter->mlmepriv;
 
-	if (rtw_chk_roam_flags(padapter, RTW_ROAM_ON_RESUME)) {
-		if (check_fwstate(pmlmepriv, WIFI_STATION_STATE)
-			&& check_fwstate(pmlmepriv, _FW_LINKED)) {
-			rtw_set_to_roam(padapter, 1);
-		}
-	}
+	/* TR10RS1_SUSPEND_DISCO: never set to_roam=1 on suspend, otherwise rtw_indicate_disconnect()
+	 * skips cfg80211_disconnected() and leaves wdev->connected stuck true (-EALREADY on resume). */
+	rtw_set_to_roam(padapter, 0);
 
 	if (check_fwstate(pmlmepriv, WIFI_STATION_STATE) && check_fwstate(pmlmepriv, _FW_LINKED)) {
 		rtw_disassoc_cmd(padapter, 0, false);
@@ -1103,15 +1100,16 @@ static int rtw_suspend_free_assoc_resource(struct adapter *padapter)
 	return _SUCCESS;
 }
 
+/* TR10RS1_SILENT_SUSPEND: skip netif_carrier_off & nl80211 disconnect during dpm_suspend;
+ * disconnect is delivered cleanly on resume in rtw_resume_process_normal(). */
 static void rtw_suspend_normal(struct adapter *padapter)
 {
 	struct net_device *pnetdev = padapter->pnetdev;
 
-	if (pnetdev) {
-		netif_carrier_off(pnetdev);
+	if (pnetdev)
 		rtw_netif_stop_queue(pnetdev);
-	}
 
+	padapter->mlmepriv.not_indic_disco = 1;
 	rtw_suspend_free_assoc_resource(padapter);
 
 	if ((rtw_hal_check_ips_status(padapter)) || (adapter_to_pwrctl(padapter)->rf_pwrstate == rf_off))
@@ -1187,6 +1185,7 @@ static int rtw_resume_process_normal(struct adapter *padapter)
 		ret = -1;
 		goto exit;
 	}
+	padapter->mlmepriv.not_indic_disco = 0;
 
 	pnetdev = padapter->pnetdev;
 	pwrpriv = adapter_to_pwrctl(padapter);
@@ -1215,8 +1214,15 @@ static int rtw_resume_process_normal(struct adapter *padapter)
 		goto exit;
 	}
 
+	/* TR10RS1_WIFI_RESUME_FIX: clear silent-suspend flag & notify wpa_supplicant cleanly after S0i3 */
 	netif_device_attach(pnetdev);
-	netif_carrier_on(pnetdev);
+	padapter->mlmepriv.not_indic_disco = 0;
+	rtw_set_to_roam(padapter, 0);
+	netif_carrier_off(pnetdev);
+	if (check_fwstate(pmlmepriv, _FW_LINKED) ||
+	    (padapter->rtw_wdev && padapter->rtw_wdev->connected))
+		rtw_indicate_disconnect(padapter);
+	rtw_netif_wake_queue(pnetdev);
 
 	if (padapter->pid[1] != 0)
 		rtw_signal_process(padapter->pid[1], SIGUSR2);

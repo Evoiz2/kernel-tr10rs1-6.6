@@ -368,14 +368,13 @@ static const struct sdhci_acpi_slot sdhci_acpi_slot_int_emmc = {
 	.priv_size	= sizeof(struct intel_host),
 };
 
+/* TR10RS1_SDIO_NO_PM: keep RTL8723BS SDIO powered (no ACPI _PS3 power-off) */
 static const struct sdhci_acpi_slot sdhci_acpi_slot_int_sdio = {
 	.quirks  = SDHCI_QUIRK_BROKEN_CARD_DETECTION |
 		   SDHCI_QUIRK_NO_LED |
 		   SDHCI_QUIRK_NO_ENDATTR_IN_NOPDESC,
 	.quirks2 = SDHCI_QUIRK2_HOST_OFF_CARD_ON,
-	.caps    = MMC_CAP_NONREMOVABLE | MMC_CAP_POWER_OFF_CARD |
-		   MMC_CAP_WAIT_WHILE_BUSY,
-	.flags   = SDHCI_ACPI_RUNTIME_PM,
+	.caps    = MMC_CAP_NONREMOVABLE | MMC_CAP_WAIT_WHILE_BUSY,
 	.pm_caps = MMC_PM_KEEP_POWER,
 	.probe_slot	= intel_probe_slot,
 	.setup_host	= intel_setup_host,
@@ -1075,7 +1074,7 @@ static const struct dev_pm_ops sdhci_acpi_pm_ops = {
 static struct platform_driver sdhci_acpi_driver = {
 	.driver = {
 		.name			= "sdhci-acpi",
-		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
+		.probe_type		= PROBE_FORCE_SYNCHRONOUS,
 		.acpi_match_table	= sdhci_acpi_ids,
 		.pm			= &sdhci_acpi_pm_ops,
 	},

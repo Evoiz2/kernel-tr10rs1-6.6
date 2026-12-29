@@ -448,6 +448,9 @@ static int rtw_sdio_suspend(struct device *dev)
 		return 0;
 	}
 
+	/* TR10RS1_SDIO_KEEP_POWER: keep SDIO card powered across s2idle/suspend */
+	if (sdio_get_host_pm_caps(func) & MMC_PM_KEEP_POWER)
+		sdio_set_host_pm_flags(func, MMC_PM_KEEP_POWER);
 	rtw_suspend_common(padapter);
 
 	return 0;
