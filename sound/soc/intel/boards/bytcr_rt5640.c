@@ -541,7 +541,36 @@ static int byt_rt5640_aif1_hw_params(struct snd_pcm_substream *substream,
 }
 
 /* Please keep this list alphabetically sorted */
+/* TR10RS1_EXT_HP_JACK: external 3.5mm HP detect on INT33FC:02 (SUS) pin 27, active-high */
+static struct gpiod_lookup_table tr10rs1_hp_gpio_table = {
+	.dev_id = "bytcr_rt5640",
+	.table = {
+		GPIO_LOOKUP("INT33FC:02", 27, "hp-det", GPIO_ACTIVE_HIGH),
+		{}
+	},
+};
+
+static struct snd_soc_jack_gpio tr10rs1_hp_gpio = {
+	.name = "hp-det",
+	.report = SND_JACK_HEADPHONE,
+	.invert = 0,
+	.debounce_time = 200,
+};
+
+static bool tr10rs1_hp_table_added;
+
 static const struct dmi_system_id byt_rt5640_quirk_table[] = {
+	{	/* Canaima / ECS TR10RS1 (BayTrail Platform, BIOS FHBYT10A.86A.0044 X64) */
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel Corporation"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "BayTrail Platform"),
+			DMI_MATCH(DMI_BIOS_VERSION, "FHBYT10A.86A.0044"),
+		},
+		.driver_data = (void *)(BYT_RT5640_DMIC1_MAP |
+					BYT_RT5640_SSP0_AIF1 |
+					BYT_RT5640_MCLK_EN |
+					BYT_RT5640_MCLK_25MHZ),
+	},
 	{	/* Acer Iconia One 7 B1-750 */
 		.matches = {
 			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Insyde"),
@@ -1459,6 +1488,24 @@ static int byt_rt5640_init(struct snd_soc_pcm_runtime *runtime)
 		}
 
 		snd_soc_component_set_jack(component, &priv->jack, &priv->jack_data);
+	} else if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		ret = snd_soc_card_jack_new_pins(card, "Headset",
+						 SND_JACK_HEADPHONE,
+						 &priv->jack, rt5640_pins,
+						 ARRAY_SIZE(rt5640_pins));
+		if (!ret) {
+			if (!tr10rs1_hp_table_added) {
+				tr10rs1_hp_gpio_table.dev_id = dev_name(card->dev);
+				gpiod_add_lookup_table(&tr10rs1_hp_gpio_table);
+				tr10rs1_hp_table_added = true;
+			}
+			ret = snd_soc_jack_add_gpiods(card->dev, &priv->jack,
+						      1, &tr10rs1_hp_gpio);
+			if (ret)
+				dev_warn(card->dev, "TR10RS1: HP GPIO jack failed: %d\n", ret);
+			else
+				dev_info(card->dev, "TR10RS1: registered 3.5mm HP jack on SUS GPIO 27\n");
+		}
 	}
 
 	if (byt_rt5640_quirk & BYT_RT5640_JD_HP_ELITEP_1000G2) {

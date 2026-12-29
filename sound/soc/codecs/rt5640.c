@@ -19,6 +19,7 @@
 #include <linux/platform_device.h>
 #include <linux/spi/spi.h>
 #include <linux/acpi.h>
+#include <linux/dmi.h>
 #include <sound/core.h>
 #include <sound/jack.h>
 #include <sound/pcm.h>
@@ -455,21 +456,39 @@ static const struct snd_kcontrol_new rt5640_specific_snd_controls[] = {
  * @event: Event id.
  *
  */
+/* TR10RS1_RT5640_DMIC_AGC: factory DMIC_CLK (idx=5) + hardware DRC/AGC & Noise Gate on ADC */
 static int set_dmic_clk(struct snd_soc_dapm_widget *w,
 	struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct rt5640_priv *rt5640 = snd_soc_component_get_drvdata(component);
 	int idx, rate;
+	bool is_tr10rs1 = dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64");
+
+	if (SND_SOC_DAPM_EVENT_OFF(event)) {
+		if (is_tr10rs1) {
+			snd_soc_component_write(component, RT5640_DRC_AGC_1, 0x2206);
+			snd_soc_component_write(component, RT5640_DRC_AGC_2, 0x1f00);
+			snd_soc_component_write(component, RT5640_DRC_AGC_3, 0x0000);
+		}
+		return 0;
+	}
 
 	rate = rt5640->sysclk / rl6231_get_pre_div(rt5640->regmap,
 		RT5640_ADDA_CLK1, RT5640_I2S_PD1_SFT);
 	idx = rl6231_calc_dmic_clk(rate);
+	if (is_tr10rs1)
+		idx = 5;
 	if (idx < 0)
 		dev_err(component->dev, "Failed to set DMIC clock\n");
 	else
 		snd_soc_component_update_bits(component, RT5640_DMIC, RT5640_DMIC_CLK_MASK,
 					idx << RT5640_DMIC_CLK_SFT);
+	if (is_tr10rs1) {
+		snd_soc_component_write(component, RT5640_DRC_AGC_2, 0x23a2);
+		snd_soc_component_write(component, RT5640_DRC_AGC_3, 0x3343);
+		snd_soc_component_write(component, RT5640_DRC_AGC_1, 0xe226);
+	}
 	return idx;
 }
 
@@ -1088,7 +1107,7 @@ static const struct snd_soc_dapm_widget rt5640_dapm_widgets[] = {
 	SND_SOC_DAPM_PGA("DMIC R2", SND_SOC_NOPM, 0, 0, NULL, 0),
 
 	SND_SOC_DAPM_SUPPLY("DMIC CLK", SND_SOC_NOPM, 0, 0,
-		set_dmic_clk, SND_SOC_DAPM_PRE_PMU),
+		set_dmic_clk, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_SUPPLY("DMIC1 Power", RT5640_DMIC, RT5640_DMIC_1_EN_SFT, 0,
 		NULL, 0),
 	SND_SOC_DAPM_SUPPLY("DMIC2 Power", RT5640_DMIC, RT5640_DMIC_2_EN_SFT, 0,
