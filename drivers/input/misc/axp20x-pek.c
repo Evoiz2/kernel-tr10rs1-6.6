@@ -25,7 +25,10 @@
 #include <linux/platform_data/x86/soc.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/jiffies.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #define AXP20X_PEK_STARTUP_MASK		(0xc0)
 #define AXP20X_PEK_SHUTDOWN_MASK	(0x03)
@@ -43,6 +46,10 @@ struct axp20x_pek {
 	struct axp20x_info *info;
 	int irq_dbr;
 	int irq_dbf;
+	spinlock_t lock;
+	struct delayed_work release_work;
+	bool pressed;
+	bool pending_release;
 };
 
 struct axp20x_time {
@@ -204,21 +211,62 @@ static struct attribute *axp20x_attrs[] = {
 };
 ATTRIBUTE_GROUPS(axp20x);
 
+static void axp20x_pek_release_work(struct work_struct *work)
+{
+	struct axp20x_pek *axp20x_pek =
+		container_of(work, struct axp20x_pek, release_work.work);
+	unsigned long flags;
+	bool report_up = false;
+
+	spin_lock_irqsave(&axp20x_pek->lock, flags);
+	if (axp20x_pek->pending_release && axp20x_pek->pressed) {
+		axp20x_pek->pending_release = false;
+		axp20x_pek->pressed = false;
+		report_up = true;
+	}
+	spin_unlock_irqrestore(&axp20x_pek->lock, flags);
+
+	if (report_up && axp20x_pek->input) {
+		input_report_key(axp20x_pek->input, KEY_POWER, false);
+		input_sync(axp20x_pek->input);
+	}
+}
+
+static void axp20x_pek_cancel_release(void *data)
+{
+	struct axp20x_pek *axp20x_pek = data;
+
+	cancel_delayed_work_sync(&axp20x_pek->release_work);
+}
+
 static irqreturn_t axp20x_pek_irq(int irq, void *pwr)
 {
 	struct input_dev *idev = pwr;
 	struct axp20x_pek *axp20x_pek = input_get_drvdata(idev);
+	unsigned long flags;
+	bool report_down = false;
 
-	/*
-	 * The power-button is connected to ground so a falling edge (dbf)
-	 * means it is pressed.
-	 */
-	if (irq == axp20x_pek->irq_dbf)
-		input_report_key(idev, KEY_POWER, true);
-	else if (irq == axp20x_pek->irq_dbr)
-		input_report_key(idev, KEY_POWER, false);
-
-	input_sync(idev);
+	/* TR10RS1: 0ms press + 60ms release debounce filters tactile switch chatter */
+	if (irq == axp20x_pek->irq_dbf) {
+		spin_lock_irqsave(&axp20x_pek->lock, flags);
+		axp20x_pek->pending_release = false;
+		if (!axp20x_pek->pressed) {
+			axp20x_pek->pressed = true;
+			report_down = true;
+		}
+		spin_unlock_irqrestore(&axp20x_pek->lock, flags);
+		cancel_delayed_work(&axp20x_pek->release_work);
+		if (report_down) {
+			input_report_key(idev, KEY_POWER, true);
+			input_sync(idev);
+		}
+	} else if (irq == axp20x_pek->irq_dbr) {
+		spin_lock_irqsave(&axp20x_pek->lock, flags);
+		axp20x_pek->pending_release = true;
+		spin_unlock_irqrestore(&axp20x_pek->lock, flags);
+		mod_delayed_work(system_wq, &axp20x_pek->release_work,
+				 msecs_to_jiffies(60));
+	}
 
 	return IRQ_HANDLED;
 }
@@ -255,6 +303,11 @@ static int axp20x_pek_probe_input_device(struct axp20x_pek *axp20x_pek,
 	input_set_capability(idev, EV_KEY, KEY_POWER);
 
 	input_set_drvdata(idev, axp20x_pek);
+	spin_lock_init(&axp20x_pek->lock);
+	INIT_DELAYED_WORK(&axp20x_pek->release_work, axp20x_pek_release_work);
+	error = devm_add_action_or_reset(&pdev->dev, axp20x_pek_cancel_release, axp20x_pek);
+	if (error)
+		return error;
 
 	error = devm_request_any_context_irq(&pdev->dev, axp20x_pek->irq_dbr,
 					     axp20x_pek_irq, 0,
@@ -340,6 +393,9 @@ static int axp20x_pek_suspend(struct device *dev)
 {
 	struct axp20x_pek *axp20x_pek = dev_get_drvdata(dev);
 
+	if (axp20x_pek->input)
+		flush_delayed_work(&axp20x_pek->release_work);
+
 	/*
 	 * As nested threaded IRQs are not automatically disabled during
 	 * suspend, we must explicitly disable non-wakeup IRQs.
@@ -381,9 +437,7 @@ static int __maybe_unused axp20x_pek_resume_noirq(struct device *dev)
 	 * Clear interrupts from button presses during suspend, to avoid
 	 * a wakeup power-button press getting reported to userspace.
 	 */
-	regmap_write(axp20x_pek->axp20x->regmap,
-		     AXP20X_IRQ1_STATE + AXP288_IRQ_POKN / 8,
-		     BIT(AXP288_IRQ_POKN % 8));
+	/* TR10RS1_ANDROID_PEK_WAKE: let KEY_POWER press+release wake Android after s2idle */
 
 	return 0;
 }

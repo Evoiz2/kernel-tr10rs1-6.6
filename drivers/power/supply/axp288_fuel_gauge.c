@@ -16,6 +16,8 @@
 #include <linux/device.h>
 #include <linux/regmap.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/pm.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/axp20x.h>
 #include <linux/platform_device.h>
@@ -87,7 +89,7 @@
 #define PROP_VOLT(a)				((a) * 1000)
 #define PROP_CURR(a)				((a) * 1000)
 
-#define AXP288_REG_UPDATE_INTERVAL		(60 * HZ)
+#define AXP288_REG_UPDATE_INTERVAL_NS		(5ULL * NSEC_PER_SEC)
 #define AXP288_FG_INTR_NUM			6
 
 #define AXP288_QUIRK_NO_BATTERY			BIT(0)
@@ -126,7 +128,7 @@ struct axp288_fg_info {
 	struct dentry *debug_file;
 
 	char valid;                 /* zero until following fields are valid */
-	unsigned long last_updated; /* in jiffies */
+	u64 last_updated; /* in boottime ns (advances across s2idle/S0i3) */
 
 	int pwr_stat;
 	int fg_res;
@@ -219,7 +221,7 @@ static int fuel_gauge_update_registers(struct axp288_fg_info *info)
 {
 	int ret;
 
-	if (info->valid && time_before(jiffies, info->last_updated + AXP288_REG_UPDATE_INTERVAL))
+	if (info->valid && (ktime_get_boottime_ns() - info->last_updated) < AXP288_REG_UPDATE_INTERVAL_NS)
 		return 0;
 
 	dev_dbg(info->dev, "Fuel Gauge updating register values...\n");
@@ -276,7 +278,7 @@ static int fuel_gauge_update_registers(struct axp288_fg_info *info)
 	info->fg_des_cap1 = ret;
 
 out_no_current_sense_res:
-	info->last_updated = jiffies;
+	info->last_updated = ktime_get_boottime_ns();
 	info->valid = 1;
 	ret = 0;
 out:
@@ -630,6 +632,37 @@ static int axp288_fuel_gauge_read_initial_regs(struct axp288_fg_info *info)
 	if (val == 0)
 		return -ENODEV;
 
+	/* TR10RS1_AXP288_FG_CAL: apply factory RS1_TCL_8100 OCV curve and fix BIOS 7205mAh DES_CAP */
+	if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		static const u8 tr10rs1_ocv[32] = {
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02,
+			0x02, 0x03, 0x05, 0x0c, 0x15, 0x22, 0x2f, 0x33,
+			0x37, 0x3b, 0x3e, 0x44, 0x49, 0x4f, 0x53, 0x56,
+			0x5c, 0x60, 0x62, 0x64, 0x64, 0x64, 0x64, 0x64,
+		};
+		bool ocv_updated = false, cap_updated = false;
+		int idx, cur_ocv, cur_cap;
+
+		for (idx = 0; idx < 32; idx++) {
+			cur_ocv = fuel_gauge_reg_readb(info, 0xc0 + idx);
+			if (cur_ocv >= 0 && cur_ocv != tr10rs1_ocv[idx]) {
+				fuel_gauge_reg_writeb(info, 0xc0 + idx, tr10rs1_ocv[idx]);
+				ocv_updated = true;
+			}
+		}
+		/* Fix BIOS inflated 7205mAh (>6800mAh = 4670*1.456) or invalid DES_CAP; keep lower learned caps */
+		cur_cap = fuel_gauge_read_15bit_word(info, AXP288_FG_DES_CAP1_REG);
+		if (cur_cap < 0 || cur_cap > 4670) {
+			fuel_gauge_reg_writeb(info, AXP288_FG_DES_CAP1_REG, 0x91);
+			fuel_gauge_reg_writeb(info, AXP288_FG_DES_CAP1_REG + 1, 0x52);
+			cap_updated = true;
+		}
+		if (ocv_updated || cap_updated)
+			dev_info(info->dev,
+				 "TR10RS1: calibrated AXP288 FG (ocv=%d cap=%d prev_raw=%d)\n",
+				 ocv_updated, cap_updated, cur_cap);
+	}
+
 	ret = fuel_gauge_reg_readb(info, AXP288_FG_DES_CAP1_REG);
 	if (ret < 0)
 		return ret;
@@ -793,11 +826,28 @@ static const struct platform_device_id axp288_fg_id_table[] = {
 };
 MODULE_DEVICE_TABLE(platform, axp288_fg_id_table);
 
+static int axp288_fuel_gauge_resume(struct device *dev)
+{
+	struct axp288_fg_info *info = dev_get_drvdata(dev);
+
+	if (info) {
+		mutex_lock(&info->lock);
+		info->valid = 0;
+		mutex_unlock(&info->lock);
+		if (info->bat)
+			power_supply_changed(info->bat);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(axp288_fuel_gauge_pm_ops, NULL, axp288_fuel_gauge_resume);
+
 static struct platform_driver axp288_fuel_gauge_driver = {
 	.probe = axp288_fuel_gauge_probe,
 	.id_table = axp288_fg_id_table,
 	.driver = {
 		.name = DEV_NAME,
+		.pm = pm_sleep_ptr(&axp288_fuel_gauge_pm_ops),
 	},
 };
 

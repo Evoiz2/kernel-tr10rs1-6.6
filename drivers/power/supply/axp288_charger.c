@@ -701,6 +701,7 @@ static void axp288_charger_otg_evt_worker(struct work_struct *work)
 	ret = axp288_charger_vbus_path_select(info, !info->otg.id_short);
 	if (ret < 0)
 		dev_warn(&info->pdev->dev, "vbus path disable failed\n");
+	power_supply_changed(info->psy_usb);
 }
 
 static int axp288_charger_handle_otg_evt(struct notifier_block *nb,
@@ -770,8 +771,11 @@ static int charger_init_hw_regs(struct axp288_chrg_info *info)
 		if (ret < 0)
 			return ret;
 	} else {
-		/* Set Vhold to the factory default / recommended 4.4V */
-		val = VBUS_ISPOUT_VHOLD_SET_4400MV << VBUS_ISPOUT_VHOLD_SET_BIT_POS;
+		/* TR10RS1_AXP288_VHOLD: use 4.1V on TR10RS1 to avoid 4.4V cable-drop throttling (~690mA) */
+		if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"))
+			val = 0x1 << VBUS_ISPOUT_VHOLD_SET_BIT_POS;
+		else
+			val = VBUS_ISPOUT_VHOLD_SET_4400MV << VBUS_ISPOUT_VHOLD_SET_BIT_POS;
 		ret = regmap_update_bits(info->regmap, AXP20X_VBUS_IPSOUT_MGMT,
 					 VBUS_ISPOUT_VHOLD_SET_MASK, val);
 		if (ret < 0) {
@@ -882,6 +886,8 @@ static int axp288_charger_probe(struct platform_device *pdev)
 		extcon_name = "intel-int3496";
 	else if (acpi_dev_present(USB_HOST_EXTCON_HID, NULL, -1))
 		extcon_name = USB_HOST_EXTCON_NAME;
+	else if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"))
+		extcon_name = AXP288_EXTCON_DEV_NAME;
 
 	if (extcon_name) {
 		info->otg.cable = extcon_get_extcon_dev(extcon_name);
