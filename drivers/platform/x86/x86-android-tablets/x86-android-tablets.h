@@ -106,6 +106,7 @@ extern const struct x86_dev_info nextbook_ares8a_info;
 extern const struct x86_dev_info peaq_c1010_info;
 extern const struct x86_dev_info whitelabel_tm800a550l_info;
 extern const struct x86_dev_info xiaomi_mipad2_info;
+extern const struct x86_dev_info canaima_tr10rs1_info;
 extern const struct dmi_system_id x86_android_tablet_ids[];
 
 #endif

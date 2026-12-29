@@ -414,7 +414,8 @@ static int __init x86_android_tablet_init(void)
 
 	return PTR_ERR_OR_ZERO(x86_android_tablet_device);
 }
-module_init(x86_android_tablet_init);
+/* TR10RS1_LATE_INITCALL: run after axp288_pmic_acpi and clk-pmc-atom probe */
+late_initcall_sync(x86_android_tablet_init);
 
 static void __exit x86_android_tablet_exit(void)
 {

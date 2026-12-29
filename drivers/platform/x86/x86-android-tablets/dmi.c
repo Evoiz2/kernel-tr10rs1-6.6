@@ -49,6 +49,17 @@ const struct dmi_system_id x86_android_tablet_ids[] __initconst = {
 		.driver_data = (void *)&asus_tf103c_info,
 	},
 	{
+		/* Canaima / ECS TR10RS1 (Bay Trail + AXP288 + OV2680 + GC0310) */
+		.ident = "Canaima TR10RS1",
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel Corporation"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "BayTrail Platform"),
+			DMI_EXACT_MATCH(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"),
+			DMI_EXACT_MATCH(DMI_BIOS_DATE, "01/14/2015"),
+		},
+		.driver_data = (void *)&canaima_tr10rs1_info,
+	},
+	{
 		/* Chuwi Hi8 (CWI509) */
 		.matches = {
 			DMI_MATCH(DMI_BOARD_VENDOR, "Hampoo"),
