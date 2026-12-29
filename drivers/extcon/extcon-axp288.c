@@ -21,6 +21,10 @@
 #include <linux/mfd/axp20x.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
+#include <linux/dmi.h>
+#include <linux/delay.h>
 
 #include <asm/cpu_device_id.h>
 #include <asm/intel-family.h>
@@ -90,6 +94,7 @@ static const unsigned int axp288_extcon_cables[] = {
 	EXTCON_CHG_USB_CDP,
 	EXTCON_CHG_USB_DCP,
 	EXTCON_USB,
+	EXTCON_USB_HOST,
 	EXTCON_NONE,
 };
 
@@ -105,7 +110,28 @@ struct axp288_extcon_info {
 	struct notifier_block id_nb;
 	unsigned int previous_cable;
 	bool vbus_attach;
+	/* TR10RS1_USB_OTG_HOST: SUS1 D+/D- mux, SUS18 ID pin, NCORE15 5V VBUS boost, SUS26 red CHG LED gate */
+	struct gpio_desc *otg_mux;
+	struct gpio_desc *otg_id;
+	struct gpio_desc *otg_vbus;
+	struct gpio_desc *chg_led_off;
+	int otg_id_irq;
+	bool otg_host_active;
+	struct delayed_work mux_check_work;
+	struct delayed_work otg_id_work;
 };
+
+static struct gpiod_lookup_table tr10rs1_usb_mux_gpio_table = {
+	.dev_id = "axp288_extcon",
+	.table = {
+		GPIO_LOOKUP("INT33FC:02", 1, "otg-mux", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("INT33FC:02", 18, "otg-id", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("INT33FC:01", 15, "otg-vbus", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("INT33FC:02", 26, "chg-led-off", GPIO_ACTIVE_HIGH),
+		{}
+	},
+};
+static bool tr10rs1_usb_mux_table_added;
 
 static const struct x86_cpu_id cherry_trail_cpu_ids[] = {
 	X86_MATCH_INTEL_FAM6_MODEL(ATOM_AIRMONT,	NULL),
@@ -216,6 +242,9 @@ static int axp288_handle_chrg_det_event(struct axp288_extcon_info *info)
 	unsigned int cable = info->previous_cable;
 	bool vbus_attach = false;
 
+	if (info->otg_host_active)
+		return 0;
+
 	ret = iosf_mbi_block_punit_i2c_access();
 	if (ret < 0)
 		return ret;
@@ -273,6 +302,22 @@ no_vbus:
 		info->previous_cable = cable;
 	}
 
+	if (info->otg_mux && !info->otg_host_active) {
+		if (!vbus_attach) {
+			gpiod_set_value_cansleep(info->otg_mux, 0);
+			pm_relax(info->dev);
+			dev_info(info->dev, "TR10RS1: USB detached, MUX (SUS pin 1) -> PMIC (0)\n");
+		} else if (cable == EXTCON_CHG_USB_SDP || cable == EXTCON_CHG_USB_CDP) {
+			gpiod_set_value_cansleep(info->otg_mux, 1);
+			pm_stay_awake(info->dev);
+			dev_info(info->dev, "TR10RS1: USB %s attached, MUX (SUS pin 1) -> DWC3 (1), stay_awake\n",
+				 cable == EXTCON_CHG_USB_CDP ? "CDP" : "SDP");
+		} else {
+			gpiod_set_value_cansleep(info->otg_mux, 0);
+			pm_relax(info->dev);
+		}
+	}
+
 	if (info->role_sw && info->vbus_attach != vbus_attach) {
 		info->vbus_attach = vbus_attach;
 		/* Setting the role can take a while */
@@ -307,6 +352,8 @@ static irqreturn_t axp288_extcon_isr(int irq, void *data)
 	struct axp288_extcon_info *info = data;
 	int ret;
 
+	/* TR10RS1: keep system awake 3s on VBUS/BC1.2 IRQ so DCP 2A charger enable finishes across s2idle */
+	pm_wakeup_event(info->dev, 3000);
 	ret = axp288_handle_chrg_det_event(info);
 	if (ret < 0)
 		dev_err(info->dev, "failed to handle the interrupt\n");
@@ -331,6 +378,120 @@ static int axp288_extcon_enable(struct axp288_extcon_info *info)
 	iosf_mbi_unblock_punit_i2c_access();
 
 	return ret;
+}
+
+static void axp288_otg_id_update(struct axp288_extcon_info *info)
+{
+	int id_val;
+
+	if (!info->otg_id)
+		return;
+
+	id_val = gpiod_get_value_cansleep(info->otg_id);
+	if (id_val < 0)
+		return;
+
+	if (id_val == 0) {
+		if (!info->otg_host_active) {
+			info->otg_host_active = true;
+			if (info->previous_cable != EXTCON_NONE) {
+				extcon_set_state_sync(info->edev, info->previous_cable, false);
+				extcon_set_state_sync(info->edev, EXTCON_USB, false);
+				info->previous_cable = EXTCON_NONE;
+			}
+			pm_relax(info->dev);
+			/* TR10RS1: pull SUS GPIO 26 (charging_status_pin, active-LOW) HIGH before 5V boost so red LED stays OFF */
+			if (info->chg_led_off)
+				gpiod_set_value_cansleep(info->chg_led_off, 1);
+			if (!iosf_mbi_block_punit_i2c_access()) {
+				/* TR10RS1: disconnect VBUS path & disable charger while 5V OTG boost is active */
+				regmap_update_bits(info->regmap, AXP20X_VBUS_IPSOUT_MGMT, BIT(7), BIT(7));
+				regmap_update_bits(info->regmap, AXP20X_CHRG_CTRL1, BIT(7), 0);
+				iosf_mbi_unblock_punit_i2c_access();
+			}
+			if (info->otg_mux)
+				gpiod_set_value_cansleep(info->otg_mux, 0);
+			if (info->otg_vbus)
+				gpiod_set_value_cansleep(info->otg_vbus, 1);
+			usleep_range(15000, 20000);
+			extcon_set_state_sync(info->edev, EXTCON_USB_HOST, true);
+			dev_info(info->dev, "TR10RS1: OTG Host attached (SUS18=0) -> MUX=0 (xHCI), 5V VBUS ON, red LED OFF (SUS26=1)\n");
+		} else {
+			if (info->chg_led_off)
+				gpiod_set_value_cansleep(info->chg_led_off, 1);
+			if (info->otg_mux)
+				gpiod_set_value_cansleep(info->otg_mux, 0);
+			if (info->otg_vbus)
+				gpiod_set_value_cansleep(info->otg_vbus, 1);
+		}
+	} else if (info->otg_host_active) {
+		extcon_set_state_sync(info->edev, EXTCON_USB_HOST, false);
+		if (info->otg_vbus)
+			gpiod_set_value_cansleep(info->otg_vbus, 0);
+		msleep(50);
+		if (!iosf_mbi_block_punit_i2c_access()) {
+			/* TR10RS1: restore VBUS path & re-enable charger after 5V OTG boost turns off */
+			regmap_update_bits(info->regmap, AXP20X_VBUS_IPSOUT_MGMT, BIT(7), 0);
+			regmap_update_bits(info->regmap, AXP20X_CHRG_CTRL1, BIT(7), BIT(7));
+			iosf_mbi_unblock_punit_i2c_access();
+		}
+		if (info->chg_led_off)
+			gpiod_set_value_cansleep(info->chg_led_off, 0);
+		info->otg_host_active = false;
+		if (info->otg_mux)
+			gpiod_set_value_cansleep(info->otg_mux, 0);
+		dev_info(info->dev, "TR10RS1: OTG Host detached (SUS18=1) -> 5V VBUS OFF, red LED auto (SUS26=0)\n");
+		schedule_delayed_work(&info->mux_check_work, msecs_to_jiffies(300));
+	}
+}
+
+static void axp288_otg_id_work(struct work_struct *work)
+{
+	struct axp288_extcon_info *info =
+		container_of(work, struct axp288_extcon_info, otg_id_work.work);
+
+	axp288_otg_id_update(info);
+}
+
+static irqreturn_t axp288_otg_id_isr(int irq, void *data)
+{
+	struct axp288_extcon_info *info = data;
+
+	mod_delayed_work(system_long_wq, &info->otg_id_work, msecs_to_jiffies(50));
+	return IRQ_HANDLED;
+}
+
+static void axp288_mux_check_work(struct work_struct *work)
+{
+	struct axp288_extcon_info *info =
+		container_of(work, struct axp288_extcon_info, mux_check_work.work);
+	bool vbus = false;
+
+	if (info->otg_host_active)
+		return;
+	if (!iosf_mbi_block_punit_i2c_access()) {
+		vbus = axp288_get_vbus_attach(info);
+		iosf_mbi_unblock_punit_i2c_access();
+	}
+	if (vbus && info->previous_cable == EXTCON_NONE)
+		axp288_handle_chrg_det_event(info);
+}
+
+static void axp288_cancel_mux_work(void *data)
+{
+	struct axp288_extcon_info *info = data;
+
+	cancel_delayed_work_sync(&info->mux_check_work);
+	cancel_delayed_work_sync(&info->otg_id_work);
+	if (info->otg_vbus)
+		gpiod_set_value_cansleep(info->otg_vbus, 0);
+	if (info->chg_led_off)
+		gpiod_set_value_cansleep(info->chg_led_off, 0);
+	if (info->otg_host_active && !iosf_mbi_block_punit_i2c_access()) {
+		regmap_update_bits(info->regmap, AXP20X_VBUS_IPSOUT_MGMT, BIT(7), 0);
+		regmap_update_bits(info->regmap, AXP20X_CHRG_CTRL1, BIT(7), BIT(7));
+		iosf_mbi_unblock_punit_i2c_access();
+	}
 }
 
 static void axp288_put_role_sw(void *data)
@@ -403,6 +564,51 @@ static int axp288_extcon_probe(struct platform_device *pdev)
 		}
 	}
 
+	INIT_DELAYED_WORK(&info->mux_check_work, axp288_mux_check_work);
+	INIT_DELAYED_WORK(&info->otg_id_work, axp288_otg_id_work);
+	ret = devm_add_action_or_reset(dev, axp288_cancel_mux_work, info);
+	if (ret)
+		return ret;
+
+	if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		if (!tr10rs1_usb_mux_table_added) {
+			gpiod_add_lookup_table(&tr10rs1_usb_mux_gpio_table);
+			tr10rs1_usb_mux_table_added = true;
+		}
+		info->otg_mux = devm_gpiod_get_optional(dev, "otg-mux", GPIOD_OUT_LOW);
+		if (IS_ERR(info->otg_mux)) {
+			if (PTR_ERR(info->otg_mux) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: otg-mux unavailable (%ld)\n", PTR_ERR(info->otg_mux));
+			info->otg_mux = NULL;
+		}
+		info->otg_id = devm_gpiod_get_optional(dev, "otg-id", GPIOD_IN);
+		if (IS_ERR(info->otg_id)) {
+			if (PTR_ERR(info->otg_id) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: otg-id unavailable (%ld)\n", PTR_ERR(info->otg_id));
+			info->otg_id = NULL;
+		}
+		info->otg_vbus = devm_gpiod_get_optional(dev, "otg-vbus", GPIOD_OUT_LOW);
+		if (IS_ERR(info->otg_vbus)) {
+			if (PTR_ERR(info->otg_vbus) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: otg-vbus unavailable (%ld)\n", PTR_ERR(info->otg_vbus));
+			info->otg_vbus = NULL;
+		}
+		info->chg_led_off = devm_gpiod_get_optional(dev, "chg-led-off", GPIOD_OUT_LOW);
+		if (IS_ERR(info->chg_led_off)) {
+			if (PTR_ERR(info->chg_led_off) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: chg-led-off (SUS26) unavailable (%ld)\n", PTR_ERR(info->chg_led_off));
+			info->chg_led_off = NULL;
+		}
+		if (info->otg_mux)
+			dev_info(dev, "TR10RS1: USB MUX (SUS1) ok, OTG ID (SUS18)=%s, 5V VBUS (NCORE15)=%s, LED gate (SUS26)=%s\n",
+				 info->otg_id ? "ok" : "none", info->otg_vbus ? "ok" : "none",
+				 info->chg_led_off ? "ok" : "none");
+	}
+
 	ret = iosf_mbi_block_punit_i2c_access();
 	if (ret < 0)
 		return ret;
@@ -473,6 +679,21 @@ static int axp288_extcon_probe(struct platform_device *pdev)
 	device_init_wakeup(dev, true);
 	platform_set_drvdata(pdev, info);
 
+	if (info->otg_id) {
+		info->otg_id_irq = gpiod_to_irq(info->otg_id);
+		if (info->otg_id_irq > 0) {
+			ret = devm_request_threaded_irq(dev, info->otg_id_irq,
+					NULL, axp288_otg_id_isr,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
+					"tr10rs1-otg-id", info);
+			if (ret)
+				dev_warn(dev, "TR10RS1: OTG ID IRQ %d failed: %d\n", info->otg_id_irq, ret);
+		}
+		axp288_otg_id_update(info);
+	}
+	if (info->otg_mux && !info->otg_host_active)
+		schedule_delayed_work(&info->mux_check_work, msecs_to_jiffies(1500));
+
 	return 0;
 }
 
@@ -480,8 +701,10 @@ static int __maybe_unused axp288_extcon_suspend(struct device *dev)
 {
 	struct axp288_extcon_info *info = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev)) {
 		enable_irq_wake(info->irq[VBUS_RISING_IRQ]);
+		enable_irq_wake(info->irq[BC_USB_CHNG_IRQ]);
+	}
 
 	return 0;
 }
@@ -495,8 +718,17 @@ static int __maybe_unused axp288_extcon_resume(struct device *dev)
 	 * connection and generate an extcon event which makes the
 	 * axp288 charger driver set the input current limit.
 	 */
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev)) {
+		disable_irq_wake(info->irq[BC_USB_CHNG_IRQ]);
 		disable_irq_wake(info->irq[VBUS_RISING_IRQ]);
+	}
+
+	if (info && info->otg_id)
+		mod_delayed_work(system_long_wq, &info->otg_id_work, msecs_to_jiffies(100));
+	if (info && info->otg_mux && !info->otg_host_active) {
+		info->previous_cable = EXTCON_NONE;
+		schedule_delayed_work(&info->mux_check_work, msecs_to_jiffies(300));
+	}
 
 	return 0;
 }

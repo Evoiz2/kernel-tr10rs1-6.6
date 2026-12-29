@@ -13,6 +13,7 @@
 #include <linux/ulpi/regs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/phy/ulpi_phy.h>
+#include <linux/dmi.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/workqueue.h>
@@ -58,6 +59,7 @@ struct tusb1210 {
 	struct gpio_desc *gpio_cs;
 	u8 otg_ctrl;
 	u8 vendor_specific2;
+	bool is_tr10rs1; /* TR10RS1_TUSB1210_66 */
 #ifdef CONFIG_POWER_SUPPLY
 	enum power_supply_usb_type chg_type;
 	enum tusb1210_chg_det_state chg_det_state;
@@ -113,6 +115,9 @@ static int tusb1210_power_on(struct phy *phy)
 static int tusb1210_power_off(struct phy *phy)
 {
 	struct tusb1210 *tusb = phy_get_drvdata(phy);
+
+	if (tusb->is_tr10rs1)
+		return 0;
 
 	gpiod_set_value_cansleep(tusb->gpio_reset, 0);
 	gpiod_set_value_cansleep(tusb->gpio_cs, 0);
@@ -530,6 +535,11 @@ static int tusb1210_probe(struct ulpi *ulpi)
 	/* DP/DM swap control */
 	if (!device_property_read_u8(&ulpi->dev, "datapolarity", &val))
 		u8p_replace_bits(&reg, val, (u8)TUSB1210_VENDOR_SPECIFIC2_DP_MASK);
+
+	if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		tusb->is_tr10rs1 = true;
+		reg = 0x6f;
+	}
 
 	ret = tusb1210_ulpi_write(tusb, TUSB1210_VENDOR_SPECIFIC2, reg);
 	if (ret)

@@ -129,8 +129,12 @@ unmap:
 	return 0;
 }
 
+/* TR10RS1_BYT_DWC3_ULPI: Bay Trail DWC3 + TI TUSB1210 ULPI PHY (USB 2.0 peripheral for PC ADB/MTP) */
 static const struct property_entry dwc3_pci_intel_properties[] = {
 	PROPERTY_ENTRY_STRING("dr_mode", "peripheral"),
+	PROPERTY_ENTRY_STRING("maximum-speed", "high-speed"),
+	PROPERTY_ENTRY_BOOL("snps,dis_u2_susphy_quirk"),
+	PROPERTY_ENTRY_BOOL("snps,dis_u3_susphy_quirk"),
 	PROPERTY_ENTRY_BOOL("linux,sysdev_is_parent"),
 	{}
 };
@@ -523,6 +527,10 @@ static int dwc3_pci_suspend(struct device *dev)
 static int dwc3_pci_resume(struct device *dev)
 {
 	struct dwc3_pci		*dwc = dev_get_drvdata(dev);
+
+	if (dwc->pci->vendor == PCI_VENDOR_ID_INTEL &&
+	    dwc->pci->device == PCI_DEVICE_ID_INTEL_BYT)
+		dwc3_byt_enable_ulpi_refclock(dwc->pci);
 
 	return dwc3_pci_dsm(dwc, PCI_INTEL_BXT_STATE_D0);
 }
