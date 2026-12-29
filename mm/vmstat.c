@@ -1689,6 +1689,9 @@ static void zoneinfo_show_print(struct seq_file *m, pg_data_t *pgdat,
 			seq_printf(m, "\n      %-12s %lu", node_stat_name(i),
 				   pages);
 		}
+		/* TR10RS1_LMKD_ZONEINFO_COMPAT: Android 11 lmkd expects workingset_refault */
+		seq_printf(m, "\n      %-12s %lu", "workingset_refault",
+			   node_page_state_pages(pgdat, WORKINGSET_REFAULT_FILE));
 	}
 	seq_printf(m,
 		   "\n  pages free     %lu"

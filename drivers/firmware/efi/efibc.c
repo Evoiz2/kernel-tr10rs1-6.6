@@ -42,10 +42,14 @@ static int efibc_reboot_notifier_call(struct notifier_block *notifier,
 	unsigned long l;
 	int ret;
 
+	/* TR10RS1_EFIBC_FASTBOOT: always write LoaderEntryOneShot & map bootloader -> fastboot */
+	/* TR10RS1_EFIBC_NUL_TERM: include trailing UTF-16 NUL required by Bay Trail efilinux */
 	ret = efibc_set_variable(L"LoaderEntryRebootReason", reason,
-				 ucs2_strlen(reason));
-	if (ret || !data)
+				 ucs2_strlen(reason) + 1);
+	if (!data)
 		return NOTIFY_DONE;
+	if (!strcmp((const char *)str, "bootloader"))
+		str = (const u8 *)"fastboot";
 
 	wdata = kmalloc(MAX_DATA_LEN * sizeof(efi_char16_t), GFP_KERNEL);
 	if (!wdata)
@@ -55,7 +59,7 @@ static int efibc_reboot_notifier_call(struct notifier_block *notifier,
 		wdata[l] = str[l];
 	wdata[l] = L'\0';
 
-	efibc_set_variable(L"LoaderEntryOneShot", wdata, l);
+	efibc_set_variable(L"LoaderEntryOneShot", wdata, l + 1);
 
 	kfree(wdata);
 	return NOTIFY_DONE;
