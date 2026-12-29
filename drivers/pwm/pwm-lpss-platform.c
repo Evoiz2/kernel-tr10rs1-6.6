@@ -13,9 +13,18 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/pwm.h>
+#include <linux/dmi.h>
 
 #include "pwm-lpss.h"
 
+
+/* TR10RS1_LPSS_PWM0_LOOKUP: bind 80860F09:00 PWM0 -> i915 0000:00:02.0 pwm_soc_backlight */
+static struct pwm_lookup tr10rs1_pwm_lookup[] = {
+	PWM_LOOKUP("80860F09:00", 0, "0000:00:02.0", "pwm_soc_backlight",
+		   31250, PWM_POLARITY_NORMAL),
+};
+static bool tr10rs1_pwm_lookup_added;
 
 static int pwm_lpss_probe_platform(struct platform_device *pdev)
 {
@@ -36,6 +45,13 @@ static int pwm_lpss_probe_platform(struct platform_device *pdev)
 		return PTR_ERR(lpwm);
 
 	platform_set_drvdata(pdev, lpwm);
+	if (!tr10rs1_pwm_lookup_added &&
+	    !strcmp(dev_name(&pdev->dev), "80860F09:00") &&
+	    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		pwm_add_table(tr10rs1_pwm_lookup, ARRAY_SIZE(tr10rs1_pwm_lookup));
+		tr10rs1_pwm_lookup_added = true;
+		dev_info(&pdev->dev, "TR10RS1: registered LPSS PWM0 pwm_soc_backlight lookup (32kHz)\n");
+	}
 
 	/*
 	 * On Cherry Trail devices the GFX0._PS0 AML checks if the controller

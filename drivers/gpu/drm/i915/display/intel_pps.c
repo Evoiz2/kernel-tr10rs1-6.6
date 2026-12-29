@@ -3,6 +3,7 @@
  * Copyright © 2020 Intel Corporation
  */
 
+#include <linux/backlight.h>
 #include "g4x_dp.h"
 #include "i915_drv.h"
 #include "i915_reg.h"
@@ -1037,6 +1038,12 @@ void intel_pps_backlight_on(struct intel_dp *intel_dp)
 	struct drm_i915_private *dev_priv = dp_to_i915(intel_dp);
 	intel_wakeref_t wakeref;
 
+	/* TR10RS1_PPS_RESPECT_BL0: keep eDP backlight OFF across background resume if brightness == 0 */
+	if (intel_dp->attached_connector &&
+	    intel_dp->attached_connector->panel.backlight.device &&
+	    intel_dp->attached_connector->panel.backlight.device->props.brightness == 0)
+		return;
+
 	/*
 	 * If we enable the backlight right away following a panel power
 	 * on, we may see slight flicker as the panel syncs with the eDP
@@ -1434,6 +1441,13 @@ static void pps_init_delays(struct intel_dp *intel_dp)
 	intel_dp->pps.panel_power_up_delay = get_delay(t1_t3);
 	intel_dp->pps.backlight_on_delay = get_delay(t8);
 	intel_dp->pps.backlight_off_delay = get_delay(t9);
+	/* TR10RS1: keep backlight dark during eDP TCON power-on/off so normally-white TN LCD never flashes white */
+	if (IS_VALLEYVIEW(dev_priv)) {
+		if (intel_dp->pps.backlight_on_delay < 260)
+			intel_dp->pps.backlight_on_delay = 260;
+		if (intel_dp->pps.backlight_off_delay < 120)
+			intel_dp->pps.backlight_off_delay = 120;
+	}
 	intel_dp->pps.panel_power_down_delay = get_delay(t10);
 	intel_dp->pps.panel_power_cycle_delay = get_delay(t11_t12);
 #undef get_delay

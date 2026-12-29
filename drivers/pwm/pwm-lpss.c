@@ -198,6 +198,12 @@ static int pwm_lpss_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			ret = pwm_lpss_prepare_enable(lpwm, pwm, state);
 		}
 	} else if (pwm_is_enabled(pwm)) {
+		/* TR10RS1_PWM_LPSS_ZERO_OFF: drive 0% duty & settle LOW before clearing PWM_ENABLE */
+		if (!pwm_lpss_is_updating(pwm)) {
+			pwm_lpss_prepare(lpwm, pwm, 0, state->period ? state->period : 31250);
+			pwm_lpss_wait_for_update(pwm);
+		}
+		usleep_range(100, 200);
 		pwm_lpss_write(pwm, pwm_lpss_read(pwm) & ~PWM_ENABLE);
 		pm_runtime_put(chip->dev);
 	}

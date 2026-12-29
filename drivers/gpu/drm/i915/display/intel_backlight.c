@@ -270,6 +270,7 @@ static void bxt_set_backlight(const struct drm_connector_state *conn_state, u32 
 	intel_de_write(i915, BXT_BLC_PWM_DUTY(panel->backlight.controller), level);
 }
 
+/* TR10RS1_VLV_EDP_EXT_PWM: keep pwm_state.enabled intact so duty=0 latches before disable */
 static void ext_pwm_set_backlight(const struct drm_connector_state *conn_state, u32 level)
 {
 	struct intel_panel *panel = &to_intel_connector(conn_state->connector)->panel;
@@ -761,6 +762,25 @@ static void __intel_backlight_enable(const struct intel_crtc_state *crtc_state,
 
 	WARN_ON(panel->backlight.max == 0);
 
+	/* TR10RS1: keep backlight OFF across s2idle/i915_drm_resume when Android brightness == 0;
+	 * if userspace already wrote a target brightness to bd->props.brightness while blocked on
+	 * connection_mutex during eDP link training, sync panel->backlight.level from it instead
+	 * of clobbering it to panel->backlight.max (100%). */
+	if (panel->backlight.device) {
+		u32 user_bl = READ_ONCE(panel->backlight.device->props.brightness);
+
+		if (user_bl == 0) {
+			panel->backlight.enabled = false;
+			panel->backlight.device->props.power = FB_BLANK_POWERDOWN;
+			return;
+		}
+		if (panel->backlight.level <= panel->backlight.min)
+			panel->backlight.level = scale(user_bl, 0,
+						       panel->backlight.device->props.max_brightness,
+						       panel->backlight.min,
+						       panel->backlight.max);
+	}
+
 	if (panel->backlight.level <= panel->backlight.min) {
 		panel->backlight.level = panel->backlight.max;
 		if (panel->backlight.device)
@@ -828,21 +848,40 @@ static u32 scale_user_to_hw(struct intel_connector *connector,
 static void intel_panel_set_backlight(const struct drm_connector_state *conn_state,
 				      u32 user_level, u32 user_max)
 {
-	struct intel_connector *connector = to_intel_connector(conn_state->connector);
-	struct intel_crtc *crtc = to_intel_crtc(conn_state->crtc);
-	struct intel_crtc_state *crtc_state = to_intel_crtc_state(crtc->base.state);
-	struct drm_i915_private *i915 = to_i915(connector->base.dev);
-	struct intel_panel *panel = &connector->panel;
+	struct intel_connector *connector;
+	struct intel_crtc *crtc;
+	struct intel_crtc_state *crtc_state;
+	struct drm_i915_private *i915;
+	struct intel_panel *panel;
 	u32 hw_level;
+
+	if (!conn_state)
+		return;
+
+	connector = to_intel_connector(conn_state->connector);
+	crtc = conn_state->crtc ? to_intel_crtc(conn_state->crtc) : NULL;
+	crtc_state = (crtc && crtc->base.state) ? to_intel_crtc_state(crtc->base.state) : NULL;
+	i915 = to_i915(connector->base.dev);
+	panel = &connector->panel;
 
 	if (!panel->backlight.present)
 		return;
 
-	// HACK: Turn off display completely when brightness is set to 0
-	if (user_level == 0 && panel->backlight.enabled) {
-		intel_backlight_disable(conn_state);
-	} else if (!panel->backlight.enabled) {
+	/* TR10RS1: cut eDP backlight power (PP_CONTROL) on 0 & never re-enable on 2nd 0 write;
+	 * guard NULL conn_state->crtc when drmfb detaches CRTC on screen-off so light@2.0-service
+	 * never oopses while holding mode_config.connection_mutex (fixes power-button wake reboot). */
+	if (user_level == 0) {
+		if (panel->backlight.enabled) {
+			if (panel->backlight.power)
+				panel->backlight.power(connector, false);
+			intel_backlight_disable(conn_state);
+		}
+	} else if (!panel->backlight.enabled && crtc_state &&
+		   crtc_state->uapi.crtc && crtc_state->uapi.active) {
+		panel->backlight.level = scale_user_to_hw(connector, user_level, user_max);
 		intel_backlight_enable(crtc_state, conn_state);
+		if (panel->backlight.power)
+			panel->backlight.power(connector, true);
 	}
 
 	mutex_lock(&i915->display.backlight.lock);
@@ -1524,6 +1563,8 @@ cnp_setup_backlight(struct intel_connector *connector, enum pipe unused)
 	return 0;
 }
 
+static const struct intel_panel_bl_funcs vlv_pwm_funcs;
+
 static int ext_pwm_setup_backlight(struct intel_connector *connector,
 				   enum pipe pipe)
 {
@@ -1532,8 +1573,9 @@ static int ext_pwm_setup_backlight(struct intel_connector *connector,
 	const char *desc;
 	u32 level;
 
-	/* Get the right PWM chip for DSI backlight according to VBT */
-	if (connector->panel.vbt.dsi.config->pwm_blc == PPS_BLC_PMIC) {
+	/* Get the right PWM chip for DSI / Valleyview eDP backlight */
+	if (connector->panel.vbt.dsi.config &&
+	    connector->panel.vbt.dsi.config->pwm_blc == PPS_BLC_PMIC) {
 		panel->backlight.pwm = pwm_get(i915->drm.dev, "pwm_pmic_backlight");
 		desc = "PMIC";
 	} else {
@@ -1542,10 +1584,11 @@ static int ext_pwm_setup_backlight(struct intel_connector *connector,
 	}
 
 	if (IS_ERR(panel->backlight.pwm)) {
-		drm_err(&i915->drm, "[CONNECTOR:%d:%s] Failed to get the %s PWM chip\n",
+		drm_err(&i915->drm, "[CONNECTOR:%d:%s] Failed to get %s PWM, falling back to VLV\n",
 			connector->base.base.id, connector->base.name, desc);
 		panel->backlight.pwm = NULL;
-		return -ENODEV;
+		panel->backlight.pwm_funcs = &vlv_pwm_funcs;
+		return vlv_setup_backlight(connector, pipe);
 	}
 
 	panel->backlight.pwm_level_max = 100; /* 100% */
@@ -1565,9 +1608,13 @@ static int ext_pwm_setup_backlight(struct intel_connector *connector,
 			    NSEC_PER_SEC / (unsigned long)panel->backlight.pwm_state.period,
 			    get_vbt_pwm_freq(connector), level);
 	} else {
-		/* Set period from VBT frequency, leave other settings at 0. */
-		panel->backlight.pwm_state.period =
-			NSEC_PER_SEC / get_vbt_pwm_freq(connector);
+		/* TR10RS1: BIOS leaves LPSS PWM0 disabled at boot; enable at 32kHz 100% duty */
+		panel->backlight.pwm_state.period = 31250;
+		panel->backlight.pwm_state.duty_cycle = 31250;
+		panel->backlight.pwm_state.polarity = PWM_POLARITY_NORMAL;
+		panel->backlight.pwm_state.enabled = true;
+		pwm_apply_might_sleep(panel->backlight.pwm, &panel->backlight.pwm_state);
+		panel->backlight.pwm_enabled = true;
 	}
 
 	drm_dbg_kms(&i915->drm,
@@ -1815,7 +1862,9 @@ void intel_backlight_init_funcs(struct intel_panel *panel)
 	} else if (HAS_PCH_SPLIT(i915)) {
 		panel->backlight.pwm_funcs = &pch_pwm_funcs;
 	} else if (IS_VALLEYVIEW(i915) || IS_CHERRYVIEW(i915)) {
-		if (connector->base.connector_type == DRM_MODE_CONNECTOR_DSI) {
+		if (connector->base.connector_type == DRM_MODE_CONNECTOR_DSI ||
+		    (IS_VALLEYVIEW(i915) &&
+		     connector->base.connector_type == DRM_MODE_CONNECTOR_eDP)) {
 			panel->backlight.pwm_funcs = &ext_pwm_funcs;
 		} else {
 			panel->backlight.pwm_funcs = &vlv_pwm_funcs;
