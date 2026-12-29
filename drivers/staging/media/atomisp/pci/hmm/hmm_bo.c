@@ -632,14 +632,21 @@ static void free_private_bo_pages(struct hmm_buffer_object *bo)
 /*Allocate pages which will be used only by ISP*/
 static int alloc_private_pages(struct hmm_buffer_object *bo)
 {
-	const gfp_t gfp = __GFP_NOWARN | __GFP_RECLAIM | __GFP_FS;
+	/* TR10RS1_HMM_RECLAIM: use GFP_KERNEL + alloc_page() fallback so page cache is reclaimed on 1GB RAM */
+	const gfp_t gfp = GFP_KERNEL | __GFP_NOWARN;
+	unsigned long filled;
 	int ret;
 
-	ret = alloc_pages_bulk_array(gfp, bo->pgnr, bo->pages);
-	if (ret != bo->pgnr) {
-		free_pages_bulk_array(ret, bo->pages);
-		dev_err(atomisp_dev, "alloc_pages_bulk_array() failed\n");
-		return -ENOMEM;
+	filled = alloc_pages_bulk_array(gfp, bo->pgnr, bo->pages);
+	while (filled < bo->pgnr) {
+		bo->pages[filled] = alloc_page(gfp);
+		if (!bo->pages[filled]) {
+			free_pages_bulk_array(filled, bo->pages);
+			dev_err(atomisp_dev, "alloc_pages_bulk_array() failed (%lu/%u)\n",
+				filled, (unsigned int)bo->pgnr);
+			return -ENOMEM;
+		}
+		filled++;
 	}
 
 	ret = set_pages_array_uc(bo->pages, bo->pgnr);

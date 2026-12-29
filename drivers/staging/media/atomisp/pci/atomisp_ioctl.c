@@ -615,6 +615,11 @@ static int atomisp_s_fmt_cap(struct file *file, void *fh,
 			     struct v4l2_format *f)
 {
 	struct video_device *vdev = video_devdata(file);
+	int ret;
+
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		return ret;
 
 	return atomisp_set_fmt(vdev, f);
 }
@@ -777,13 +782,19 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
 	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
-	struct atomisp_input_subdev *input = &isp->inputs[asd->input_curr];
+	struct atomisp_input_subdev *input;
 	struct v4l2_subdev_frame_size_enum fse = {
 		.index = fsize->index,
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
-		.code = input->code,
 	};
 	int ret;
+
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		return ret;
+
+	input = &isp->inputs[asd->input_curr];
+	fse.code = input->code;
 
 	if (input->crop_support)
 		return atomisp_enum_framesizes_crop(isp, fsize);
@@ -799,31 +810,49 @@ static int atomisp_enum_framesizes(struct file *file, void *priv,
 	return 0;
 }
 
+/* TR10RS1_FPS_INTERVALS: report real sensor FPS (30/15) so Android camera.x86.so never drops to 1 FPS */
 static int atomisp_enum_frameintervals(struct file *file, void *priv,
 				       struct v4l2_frmivalenum *fival)
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
 	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
+	struct atomisp_input_subdev *input;
 	struct v4l2_subdev_frame_interval_enum fie = {
-		.code	= atomisp_in_fmt_conv[0].code,
 		.index = fival->index,
 		.width = fival->width,
 		.height = fival->height,
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 	};
+	struct v4l2_subdev_frame_interval fi = { 0 };
 	int ret;
 
-	ret = v4l2_subdev_call(isp->inputs[asd->input_curr].camera,
-			       pad, enum_frame_interval, NULL,
-			       &fie);
+	ret = atomisp_select_vdev_input(vdev);
 	if (ret)
 		return ret;
 
-	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-	fival->discrete = fie.interval;
+	input = &isp->inputs[asd->input_curr];
+	fie.code = input->code ? input->code : atomisp_in_fmt_conv[0].code;
 
-	return ret;
+	ret = v4l2_subdev_call(input->camera, pad, enum_frame_interval, NULL, &fie);
+	if (!ret) {
+		fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+		fival->discrete = fie.interval;
+		return 0;
+	}
+
+	if (fival->index > 0)
+		return -EINVAL;
+
+	ret = v4l2_subdev_call(input->camera, video, g_frame_interval, &fi);
+	fival->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+	if (!ret && fi.interval.numerator && fi.interval.denominator) {
+		fival->discrete = fi.interval;
+	} else {
+		fival->discrete.numerator = 1;
+		fival->discrete.denominator = 30;
+	}
+	return 0;
 }
 
 static int atomisp_enum_fmt_cap(struct file *file, void *fh,
@@ -839,6 +868,10 @@ static int atomisp_enum_fmt_cap(struct file *file, void *fh,
 	struct v4l2_subdev *camera;
 	unsigned int i, fi = 0;
 	int rval;
+
+	rval = atomisp_select_vdev_input(vdev);
+	if (rval)
+		return rval;
 
 	camera = isp->inputs[asd->input_curr].camera;
 	if(!camera) {
@@ -890,6 +923,11 @@ static int atomisp_try_fmt_cap(struct file *file, void *fh,
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_device *isp = video_get_drvdata(vdev);
+	int ret;
+
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		return ret;
 
 	return atomisp_try_fmt(isp, &f->fmt.pix, NULL, NULL);
 }
@@ -899,6 +937,11 @@ static int atomisp_g_fmt_cap(struct file *file, void *fh,
 {
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_video_pipe *pipe;
+	int ret;
+
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		return ret;
 
 	pipe = atomisp_to_video_pipe(vdev);
 
@@ -1708,13 +1751,29 @@ static int atomisp_g_parm(struct file *file, void *fh,
 	struct video_device *vdev = video_devdata(file);
 	struct atomisp_sub_device *asd = atomisp_to_video_pipe(vdev)->asd;
 	struct atomisp_device *isp = video_get_drvdata(vdev);
+	int ret;
 
 	if (parm->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) {
 		dev_err(isp->dev, "unsupported v4l2 buf type\n");
 		return -EINVAL;
 	}
 
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		return ret;
+
 	parm->parm.capture.capturemode = asd->run_mode->val;
+	{
+		struct v4l2_subdev_frame_interval fi = { 0 };
+		if (!v4l2_subdev_call(isp->inputs[asd->input_curr].camera,
+				      video, g_frame_interval, &fi) &&
+		    fi.interval.numerator && fi.interval.denominator) {
+			parm->parm.capture.timeperframe = fi.interval;
+		} else {
+			parm->parm.capture.timeperframe.numerator = 1;
+			parm->parm.capture.timeperframe.denominator = 30;
+		}
+	}
 
 	return 0;
 }
@@ -1733,6 +1792,10 @@ static int atomisp_s_parm(struct file *file, void *fh,
 		dev_err(isp->dev, "unsupported v4l2 buf type\n");
 		return -EINVAL;
 	}
+
+	rval = atomisp_select_vdev_input(vdev);
+	if (rval)
+		return rval;
 
 	asd->high_speed_mode = false;
 	switch (parm->parm.capture.capturemode) {

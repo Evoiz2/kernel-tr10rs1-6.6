@@ -231,4 +231,6 @@ struct atomisp_device {
 
 extern struct device *atomisp_dev;
 
+int atomisp_select_vdev_input(struct video_device *vdev);
+
 #endif /* __ATOMISP_INTERNAL_H__ */

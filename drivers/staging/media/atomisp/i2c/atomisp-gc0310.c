@@ -16,6 +16,7 @@
  *
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
@@ -86,6 +87,7 @@ struct gc0310_device {
 	struct fwnode_handle *ep_fwnode;
 	struct gpio_desc *reset;
 	struct gpio_desc *powerdown;
+	struct clk *xvclk; /* TR10RS1_GC0310_XVCLK */
 
 	struct gc0310_mode {
 		struct v4l2_mbus_framefmt fmt;
@@ -579,7 +581,7 @@ static int gc0310_init_controls(struct gc0310_device *dev)
 	dev->sd.ctrl_handler = hdl;
 
 	dev->ctrls.exposure =
-		v4l2_ctrl_new_std(hdl, &ctrl_ops, V4L2_CID_EXPOSURE, 0, 4095, 1, 1023);
+		v4l2_ctrl_new_std(hdl, &ctrl_ops, V4L2_CID_EXPOSURE, 0, 4095, 1, 480);
 
 	/* 32 steps at base gain 1 + 64 half steps at base gain 2 */
 	dev->ctrls.gain =
@@ -601,6 +603,12 @@ static void gc0310_remove(struct i2c_client *client)
 	mutex_destroy(&dev->input_lock);
 	fwnode_handle_put(dev->ep_fwnode);
 	pm_runtime_disable(&client->dev);
+	if (!pm_runtime_status_suspended(&client->dev)) {
+		gpiod_set_value_cansleep(dev->powerdown, 1);
+		gpiod_set_value_cansleep(dev->reset, 1);
+		clk_disable_unprepare(dev->xvclk);
+		pm_runtime_set_suspended(&client->dev);
+	}
 }
 
 static int gc0310_probe(struct i2c_client *client)
@@ -634,6 +642,12 @@ static int gc0310_probe(struct i2c_client *client)
 				     "getting powerdown GPIO\n");
 	}
 
+	dev->xvclk = devm_clk_get_optional(&client->dev, "xvclk");
+	if (IS_ERR(dev->xvclk)) {
+		fwnode_handle_put(dev->ep_fwnode);
+		return dev_err_probe(&client->dev, PTR_ERR(dev->xvclk), "getting xvclk\n");
+	}
+
 	mutex_init(&dev->input_lock);
 	v4l2_i2c_subdev_init(&dev->sd, client, &gc0310_ops);
 	gc0310_fill_format(&dev->mode.fmt);
@@ -652,7 +666,8 @@ static int gc0310_probe(struct i2c_client *client)
 	dev->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	dev->pad.flags = MEDIA_PAD_FL_SOURCE;
 	dev->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
-	dev->sd.fwnode = dev->ep_fwnode;
+	/* TR10RS1: Linux 6.6 v4l2-async requires device fwnode (not endpoint) for swnode subdevs */
+	dev->sd.fwnode = dev_fwnode(&client->dev);
 
 	ret = gc0310_init_controls(dev);
 	if (ret) {
@@ -682,6 +697,7 @@ static int gc0310_suspend(struct device *dev)
 
 	gpiod_set_value_cansleep(gc0310_dev->powerdown, 1);
 	gpiod_set_value_cansleep(gc0310_dev->reset, 1);
+	clk_disable_unprepare(gc0310_dev->xvclk);
 	return 0;
 }
 
@@ -689,7 +705,11 @@ static int gc0310_resume(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct gc0310_device *gc0310_dev = to_gc0310_sensor(sd);
+	int ret;
 
+	ret = clk_prepare_enable(gc0310_dev->xvclk);
+	if (ret)
+		return ret;
 	usleep_range(10000, 15000);
 	gpiod_set_value_cansleep(gc0310_dev->reset, 0);
 	usleep_range(10000, 15000);
@@ -706,12 +726,19 @@ static const struct acpi_device_id gc0310_acpi_match[] = {
 };
 MODULE_DEVICE_TABLE(acpi, gc0310_acpi_match);
 
+static const struct i2c_device_id gc0310_id[] = {
+	{ "gc0310" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(i2c, gc0310_id);
+
 static struct i2c_driver gc0310_driver = {
 	.driver = {
 		.name = "gc0310",
 		.pm = pm_sleep_ptr(&gc0310_pm_ops),
 		.acpi_match_table = gc0310_acpi_match,
 	},
+	.id_table = gc0310_id,
 	.probe = gc0310_probe,
 	.remove = gc0310_remove,
 };

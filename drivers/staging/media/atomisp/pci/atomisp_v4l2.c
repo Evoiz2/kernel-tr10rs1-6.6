@@ -351,11 +351,27 @@ int atomisp_video_init(struct atomisp_video_pipe *video)
 	video->vdev.release = video_device_release_empty;
 	video_set_drvdata(&video->vdev, video->isp);
 
+	/* TR10RS1_DUAL_VIDEO_NODES: initialize secondary /dev/video1 node for front sensor */
+	video->pad_front.flags = MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&video->vdev_front.entity, 1, &video->pad_front);
+	if (ret < 0)
+		return ret;
+	strscpy(video->vdev_front.name, "ATOMISP video front", sizeof(video->vdev_front.name));
+	video->vdev_front.fops = &atomisp_fops;
+	video->vdev_front.ioctl_ops = &atomisp_ioctl_ops;
+	video->vdev_front.lock = &video->isp->mutex;
+	video->vdev_front.release = video_device_release_empty;
+	video_set_drvdata(&video->vdev_front, video->isp);
+
 	return 0;
 }
 
 void atomisp_video_unregister(struct atomisp_video_pipe *video)
 {
+	if (video_is_registered(&video->vdev_front)) {
+		media_entity_cleanup(&video->vdev_front.entity);
+		video_unregister_device(&video->vdev_front);
+	}
 	if (video_is_registered(&video->vdev)) {
 		media_entity_cleanup(&video->vdev.entity);
 		video_unregister_device(&video->vdev);
@@ -1079,6 +1095,20 @@ int atomisp_register_device_nodes(struct atomisp_device *isp)
 				    &isp->asd.video_out.vdev.entity, 0, 0);
 	if (err)
 		return err;
+
+	if (isp->input_cnt >= 2 && isp->inputs[1].type == RAW_CAMERA) {
+		isp->asd.video_out.vdev_front.v4l2_dev = &isp->v4l2_dev;
+		isp->asd.video_out.vdev_front.device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+		err = video_register_device(&isp->asd.video_out.vdev_front, VFL_TYPE_VIDEO, -1);
+		if (err)
+			return err;
+		err = media_create_pad_link(&isp->asd.subdev.entity, ATOMISP_SUBDEV_PAD_SOURCE,
+					    &isp->asd.video_out.vdev_front.entity, 0, 0);
+		if (err)
+			return err;
+		dev_info(isp->dev, "TR10RS1: registered dual V4L2 nodes /dev/video%d (rear) + /dev/video%d (front)\n",
+			 isp->asd.video_out.vdev.num, isp->asd.video_out.vdev_front.num);
+	}
 
 	err = v4l2_device_register_subdev_nodes(&isp->v4l2_dev);
 	if (err)

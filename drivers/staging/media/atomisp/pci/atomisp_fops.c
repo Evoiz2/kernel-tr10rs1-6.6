@@ -486,6 +486,64 @@ static void atomisp_subdev_init_struct(struct atomisp_sub_device *asd)
 /*
  * file operation functions
  */
+/* TR10RS1_DUAL_VIDEO_NODES: switch active sensor to match /dev/video0 (rear, port 1) or /dev/video1 (front, port 0) */
+int atomisp_select_vdev_input(struct video_device *vdev)
+{
+	struct atomisp_device *isp = video_get_drvdata(vdev);
+	struct atomisp_video_pipe *pipe = atomisp_to_video_pipe(vdev);
+	struct atomisp_sub_device *asd = pipe->asd;
+	unsigned int want_port = (vdev == &pipe->vdev_front) ? 0 : 1;
+	unsigned int target = 0, idx;
+	struct v4l2_rect clear_compose = {0};
+	int ret;
+
+	if (!isp->input_cnt)
+		return -EINVAL;
+
+	for (idx = 0; idx < isp->input_cnt; idx++) {
+		if (isp->inputs[idx].type == RAW_CAMERA && isp->inputs[idx].port == want_port) {
+			target = idx;
+			break;
+		}
+	}
+
+	if (!isp->inputs[target].camera)
+		return -EINVAL;
+
+	if (asd->input_curr == target && isp->inputs[target].asd == asd)
+		return 0;
+
+	if (vb2_is_busy(&pipe->vb_queue) || asd->streaming)
+		return -EBUSY;
+
+	if (isp->inputs[asd->input_curr].asd == asd) {
+		ret = v4l2_subdev_call(isp->inputs[asd->input_curr].camera,
+				       core, s_power, 0);
+		if (ret && ret != -ENOIOCTLCMD)
+			dev_warn(isp->dev, "Failed to power-off sensor %u (%d)\n",
+				 asd->input_curr, ret);
+		isp->inputs[asd->input_curr].asd = NULL;
+	}
+
+	ret = v4l2_subdev_call(isp->inputs[target].camera, core, s_power, 1);
+	if (ret && ret != -ENOIOCTLCMD) {
+		dev_err(isp->dev, "Failed to power-on sensor %u (%d)\n", target, ret);
+		return ret;
+	}
+
+	asd->input_curr = target;
+	isp->inputs[target].asd = asd;
+	pipe->pix.sizeimage = 0;
+	atomisp_subdev_set_selection(&asd->subdev, NULL,
+				     V4L2_SUBDEV_FORMAT_ACTIVE,
+				     ATOMISP_SUBDEV_PAD_SOURCE,
+				     V4L2_SEL_TGT_COMPOSE, 0,
+				     &clear_compose);
+	atomisp_update_run_mode(asd);
+	v4l2_subdev_call(isp->inputs[target].camera, video, s_routing, 0, 0, 0);
+	return 0;
+}
+
 static int atomisp_open(struct file *file)
 {
 	struct video_device *vdev = video_devdata(file);
@@ -508,13 +566,16 @@ static int atomisp_open(struct file *file)
 		goto error;
 	}
 
-	/*
-	 * atomisp does not allow multiple open
-	 */
+	/* TR10RS1: allow non-streaming multi-open so idle /dev/video0 fd never blocks /dev/video1 */
 	if (pipe->users) {
-		dev_dbg(isp->dev, "video node already opened\n");
+		if (!vb2_is_busy(&pipe->vb_queue) && !asd->streaming) {
+			ret = atomisp_select_vdev_input(vdev);
+			if (ret)
+				goto error;
+		}
+		pipe->users++;
 		mutex_unlock(&isp->mutex);
-		return -EBUSY;
+		return 0;
 	}
 
 	/* runtime power management, turn on ISP */
@@ -535,6 +596,10 @@ static int atomisp_open(struct file *file)
 	atomisp_subdev_init_struct(asd);
 	/* Ensure that a mode is set */
 	v4l2_ctrl_s_ctrl(asd->run_mode, ATOMISP_RUN_MODE_PREVIEW);
+
+	ret = atomisp_select_vdev_input(vdev);
+	if (ret)
+		goto css_error;
 
 	pipe->users++;
 	mutex_unlock(&isp->mutex);
@@ -568,6 +633,23 @@ static int atomisp_release(struct file *file)
 	mutex_lock(&isp->mutex);
 
 	pipe->users--;
+	if (pipe->users > 0) {
+		/* Power off the closed node's sensor if idle so front LED turns off immediately */
+		if (!vb2_is_busy(&pipe->vb_queue) && !asd->streaming) {
+			unsigned int closed_port = (vdev == &pipe->vdev_front) ? 0 : 1;
+
+			if (isp->inputs[asd->input_curr].asd == asd &&
+			    isp->inputs[asd->input_curr].port == closed_port) {
+				ret = v4l2_subdev_call(isp->inputs[asd->input_curr].camera,
+						       core, s_power, 0);
+				if (ret && ret != -ENOIOCTLCMD)
+					dev_warn(isp->dev, "Failed to power-off sensor on release\n");
+				isp->inputs[asd->input_curr].asd = NULL;
+			}
+		}
+		mutex_unlock(&isp->mutex);
+		return 0;
+	}
 
 	/*
 	 * A little trick here:

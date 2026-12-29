@@ -847,6 +847,8 @@ static int atomisp_init_subdev_pipe(struct atomisp_sub_device *asd,
 		return ret;
 
 	pipe->vdev.queue = &pipe->vb_queue;
+	/* TR10RS1_DUAL_VIDEO_NODES */
+	pipe->vdev_front.queue = &pipe->vb_queue;
 	pipe->vdev.queue->lock = &pipe->vb_queue_mutex;
 
 	INIT_LIST_HEAD(&pipe->buffers_in_css);

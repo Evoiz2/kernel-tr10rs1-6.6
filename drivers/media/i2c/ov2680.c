@@ -161,6 +161,7 @@ struct ov2680_dev {
 	struct regulator_bulk_data	supplies[OV2680_NUM_SUPPLIES];
 
 	struct gpio_desc		*pwdn_gpio;
+	struct gpio_desc		*reset_gpio; /* TR10RS1_OV2680_DUAL_GPIO */
 	struct mutex			lock; /* protect members */
 
 	bool				is_streaming;
@@ -272,20 +273,24 @@ static inline struct v4l2_subdev *ctrl_to_sd(struct v4l2_ctrl *ctrl)
 
 static void ov2680_power_up(struct ov2680_dev *sensor)
 {
-	if (!sensor->pwdn_gpio)
-		return;
-
-	gpiod_set_value(sensor->pwdn_gpio, 0);
-	usleep_range(5000, 10000);
+	if (sensor->pwdn_gpio) {
+		gpiod_set_value_cansleep(sensor->pwdn_gpio, 0);
+		usleep_range(5000, 10000);
+	}
+	if (sensor->reset_gpio) {
+		gpiod_set_value_cansleep(sensor->reset_gpio, 0);
+		usleep_range(5000, 10000);
+	}
 }
 
 static void ov2680_power_down(struct ov2680_dev *sensor)
 {
-	if (!sensor->pwdn_gpio)
-		return;
-
-	gpiod_set_value(sensor->pwdn_gpio, 1);
-	usleep_range(5000, 10000);
+	if (sensor->reset_gpio)
+		gpiod_set_value_cansleep(sensor->reset_gpio, 1);
+	if (sensor->pwdn_gpio)
+		gpiod_set_value_cansleep(sensor->pwdn_gpio, 1);
+	if (sensor->pwdn_gpio || sensor->reset_gpio)
+		usleep_range(5000, 10000);
 }
 
 static void ov2680_set_bayer_order(struct ov2680_dev *sensor,
@@ -528,11 +533,17 @@ static int ov2680_power_on(struct ov2680_dev *sensor)
 		return ret;
 	}
 
+	/* TR10RS1: enable XVCLK (19.2 MHz) BEFORE releasing XSHUTDN/RESET per OV2680 datasheet */
+	ret = clk_prepare_enable(sensor->xvclk);
+	if (ret < 0)
+		goto err_disable_regulators;
+
 	if (!sensor->pwdn_gpio) {
 		ret = cci_write(sensor->regmap, OV2680_REG_SOFT_RESET, 0x01,
 				NULL);
 		if (ret != 0) {
 			dev_err(sensor->dev, "sensor soft reset failed\n");
+			clk_disable_unprepare(sensor->xvclk);
 			goto err_disable_regulators;
 		}
 		usleep_range(1000, 2000);
@@ -541,10 +552,7 @@ static int ov2680_power_on(struct ov2680_dev *sensor)
 		ov2680_power_up(sensor);
 	}
 
-	ret = clk_prepare_enable(sensor->xvclk);
-	if (ret < 0)
-		goto err_disable_regulators;
-
+	usleep_range(5000, 10000);
 	return 0;
 
 err_disable_regulators:
@@ -1039,16 +1047,23 @@ static int ov2680_parse_dt(struct ov2680_dev *sensor)
 	 * so fallback to that if there is no "powerdown" pin.
 	 */
 	gpio = devm_gpiod_get_optional(dev, "powerdown", GPIOD_OUT_HIGH);
-	if (!gpio)
-		gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	ret = PTR_ERR_OR_ZERO(gpio);
+	if (ret < 0) {
+		dev_dbg(dev, "error while getting powerdown gpio: %d\n", ret);
+		goto out_free_bus_cfg;
+	}
+	sensor->pwdn_gpio = gpio;
 
+	gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
 	ret = PTR_ERR_OR_ZERO(gpio);
 	if (ret < 0) {
 		dev_dbg(dev, "error while getting reset gpio: %d\n", ret);
 		goto out_free_bus_cfg;
 	}
-
-	sensor->pwdn_gpio = gpio;
+	if (!sensor->pwdn_gpio)
+		sensor->pwdn_gpio = gpio;
+	else
+		sensor->reset_gpio = gpio;
 
 	sensor->xvclk = devm_clk_get_optional(dev, "xvclk");
 	if (IS_ERR(sensor->xvclk)) {
@@ -1168,6 +1183,15 @@ static int ov2680_probe(struct i2c_client *client)
 		goto lock_destroy;
 
 	ret = ov2680_check_id(sensor);
+	if (ret == -EREMOTEIO && client->addr == 0x36) {
+		/* Try alternate OV2680 SID=1 I2C address 0x10 (8-bit 0x20) */
+		client->addr = 0x10;
+		ret = ov2680_check_id(sensor);
+		if (ret < 0)
+			client->addr = 0x36;
+		else
+			dev_info(dev, "TR10RS1: OV2680 detected at alternate I2C addr 0x10\n");
+	}
 	if (ret < 0)
 		goto err_powerdown;
 
@@ -1268,6 +1292,12 @@ static const struct acpi_device_id ov2680_acpi_ids[] = {
 };
 MODULE_DEVICE_TABLE(acpi, ov2680_acpi_ids);
 
+static const struct i2c_device_id ov2680_id[] = {
+	{ "ov2680" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(i2c, ov2680_id);
+
 static struct i2c_driver ov2680_i2c_driver = {
 	.driver = {
 		.name  = "ov2680",
@@ -1275,6 +1305,7 @@ static struct i2c_driver ov2680_i2c_driver = {
 		.of_match_table	= ov2680_dt_ids,
 		.acpi_match_table = ov2680_acpi_ids,
 	},
+	.id_table	= ov2680_id,
 	.probe		= ov2680_probe,
 	.remove		= ov2680_remove,
 };

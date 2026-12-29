@@ -15,3 +15,6 @@ obj-$(CONFIG_VIDEO_ATOMISP_MSRLIST_HELPER) += atomisp-libmsrlisthelper.o
 #
 
 obj-$(CONFIG_VIDEO_ATOMISP_LM3554) += atomisp-lm3554.o
+
+# TR10RS1_ATOMISP_NO_LTO: keep Clang, disable ThinLTO on AtomISP sensors
+ccflags-remove-y += $(CC_FLAGS_LTO)

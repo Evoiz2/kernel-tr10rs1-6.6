@@ -314,3 +314,6 @@ DEFINES += -DISP2401
 endif
 
 ccflags-y += $(INCLUDES) $(DEFINES) -fno-common
+
+# TR10RS1_ATOMISP_NO_LTO: keep Clang, disable ThinLTO on staging AtomISP
+ccflags-remove-y += $(CC_FLAGS_LTO)

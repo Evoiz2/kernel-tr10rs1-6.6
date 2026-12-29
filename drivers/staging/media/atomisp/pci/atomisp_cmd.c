@@ -93,8 +93,10 @@ struct camera_mipi_info *atomisp_to_sensor_mipi_info(struct v4l2_subdev *sd)
  */
 struct atomisp_video_pipe *atomisp_to_video_pipe(struct video_device *dev)
 {
-	return (struct atomisp_video_pipe *)
-	       container_of(dev, struct atomisp_video_pipe, vdev);
+	/* TR10RS1_DUAL_VIDEO_NODES: support both vdev (/dev/video0) and vdev_front (/dev/video1) */
+	struct atomisp_device *isp = video_get_drvdata(dev);
+
+	return &isp->asd.video_out;
 }
 
 static unsigned short atomisp_get_sensor_fps(struct atomisp_sub_device *asd)

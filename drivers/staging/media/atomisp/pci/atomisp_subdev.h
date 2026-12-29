@@ -47,8 +47,11 @@ struct atomisp_sub_device;
 
 struct atomisp_video_pipe {
 	struct video_device vdev;
+	/* TR10RS1_DUAL_VIDEO_NODES: secondary /dev/video1 node for front camera (port 0) */
+	struct video_device vdev_front;
 	enum v4l2_buf_type type;
 	struct media_pad pad;
+	struct media_pad pad_front;
 	struct vb2_queue vb_queue;
 	/* Lock for vb_queue, when also taking isp->mutex this must be taken first! */
 	struct mutex vb_queue_mutex;

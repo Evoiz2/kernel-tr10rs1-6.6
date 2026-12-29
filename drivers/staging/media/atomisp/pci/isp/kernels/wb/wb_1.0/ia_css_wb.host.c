@@ -22,11 +22,12 @@
 
 #include "ia_css_wb.host.h"
 
+/* TR10RS1_WB_TUNING: neutralize raw Bayer green/cool cast (gr=1.0, r=1.54, b=1.42, gb=1.0) */
 const struct ia_css_wb_config default_wb_config = {
 	1,
 	32768,
-	32768,
-	32768,
+	50500,
+	46500,
 	32768
 };
 
