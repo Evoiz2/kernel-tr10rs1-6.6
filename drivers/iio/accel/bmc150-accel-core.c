@@ -2520,8 +2520,13 @@ int bmc150_accel_core_probe(struct device *dev, struct regmap *regmap, int irq,
 						IRQF_TRIGGER_RISING,
 						BMC150_ACCEL_IRQ_NAME,
 						indio_dev);
-		if (ret)
-			goto err_buffer_cleanup;
+		if (ret) {
+			/* TR10RS1_ACCEL_IRQ_FALLBACK: polled IIO mode without touching ULPI pin */
+			dev_warn(dev, "TR10RS1: accel IRQ %d unavailable (%d), using polled IIO mode\n", irq, ret);
+			data->irq = 0;
+		}
+	}
+	if (data->irq > 0) {
 
 		/*
 		 * Set latched mode interrupt. While certain interrupts are

@@ -114,6 +114,15 @@ static const struct dmi_system_id dmi_use_low_level_irq[] = {
  */
 static const struct dmi_system_id dmi_invalid_acpi_index[] = {
 	{
+		/* TR10RS1_SKIP_INVALID_HOME_BTN: PNP0C40 home (acpi_index 1, SUS GPIO 21) is bogus mux:1 */
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel Corporation"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "BayTrail Platform"),
+			DMI_MATCH(DMI_BIOS_VERSION, "FHBYT10A.86A.0044"),
+		},
+		.driver_data = (void *)1l,
+	},
+	{
 		/*
 		 * Lenovo Yoga Book X90F / X90L, the PNP0C40 home button entry
 		 * points to a GPIO which is not a home button and which is

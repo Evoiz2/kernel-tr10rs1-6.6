@@ -22,6 +22,7 @@
 #include <linux/string_helpers.h>
 
 #include <linux/pinctrl/pinctrl.h>
+#include <linux/dmi.h>
 #include <linux/pinctrl/pinmux.h>
 #include <linux/pinctrl/pinconf.h>
 #include <linux/pinctrl/pinconf-generic.h>
@@ -1353,6 +1354,12 @@ static int byt_irq_type(struct irq_data *d, unsigned int type)
 
 	raw_spin_lock_irqsave(&byt_lock, flags);
 	value = readl(reg);
+	if ((value & BYT_PIN_MUX) != byt_get_gpio_mux(vg, hwirq)) {
+		raw_spin_unlock_irqrestore(&byt_lock, flags);
+		dev_warn(vg->dev, "TR10RS1: refusing GPIO IRQ on alt-mux pin %lu (mux %u)\n",
+			 hwirq, value & BYT_PIN_MUX);
+		return -EINVAL;
+	}
 
 	WARN(value & BYT_DIRECT_IRQ_EN,
 	     "Bad pad config for IO mode, force DIRECT_IRQ_EN bit clearing");
@@ -1485,6 +1492,23 @@ static void byt_init_irq_valid_mask(struct gpio_chip *chip,
 		}
 
 		value = readl(reg);
+		/* TR10RS1_BYT_PINCTRL_66: Goodix INT (SUS pin 3) & LPSS PWM0 (SCORE pin 94) */
+		if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+			if (chip->label && !strcmp(chip->label, "INT33FC:02") &&
+			    pin == 3 && (value & BYT_DIRECT_IRQ_EN)) {
+				value &= ~(BYT_DIRECT_IRQ_EN | BYT_TRIG_POS | BYT_TRIG_NEG | BYT_TRIG_LVL);
+				writel(value, reg);
+				dev_info(vg->dev, "TR10RS1: cleared direct_irq_en on SUS GPIO 3 (Goodix INT)\n");
+			} else if (chip->label && !strcmp(chip->label, "INT33FC:00") &&
+				   pin == 94) {
+				void __iomem *val_reg = byt_gpio_reg(vg, pin, BYT_VAL_REG);
+				value = (value & ~BYT_PIN_MUX) | 1;
+				writel(value, reg);
+				if (val_reg)
+					writel(0x05, val_reg);
+				dev_info(vg->dev, "TR10RS1: switched SCORE pin 94 (SIO_PWM0) to mux:1 for LPSS PWM0\n");
+			}
+		}
 		if (value & BYT_DIRECT_IRQ_EN) {
 			if (byt_direct_irq_sanity_check(vg, i, value)) {
 				clear_bit(i, valid_mask);

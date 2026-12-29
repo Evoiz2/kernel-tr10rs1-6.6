@@ -633,7 +633,7 @@ static int iTCO_wdt_probe(struct platform_device *pdev)
 #ifdef CONFIG_ACPI
 static inline bool __maybe_unused need_suspend(void)
 {
-	return acpi_target_system_state() == ACPI_STATE_S0;
+	return true; /* TR10RS1_TCO_PM_SAFE */
 }
 #else
 static inline bool __maybe_unused need_suspend(void) { return true; }
@@ -657,8 +657,10 @@ static int __maybe_unused iTCO_wdt_resume_noirq(struct device *dev)
 {
 	struct iTCO_wdt_private *p = dev_get_drvdata(dev);
 
-	if (p->suspended)
+	if (p->suspended) {
 		iTCO_wdt_start(&p->wddev);
+		iTCO_wdt_ping(&p->wddev);
+	}
 
 	return 0;
 }

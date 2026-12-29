@@ -454,6 +454,12 @@ static acpi_status acpi_gpiochip_alloc_event(struct acpi_resource *ares,
 	if (!handler)
 		return AE_OK;
 
+	if (!strcmp(dev_name(chip->parent), "INT33FC:02") && pin == 18 &&
+	    acpi_gpio_in_ignore_list(ignore_interrupt, dev_name(chip->parent), pin)) {
+		dev_info(chip->parent, "TR10RS1: skipping ACPI:Event claim on OTG ID pin %u\n", pin);
+		return AE_OK;
+	}
+
 	desc = acpi_request_own_gpiod(chip, agpio, 0, "ACPI:Event");
 	if (IS_ERR(desc)) {
 		dev_err(chip->parent,
@@ -1527,6 +1533,17 @@ static int __init acpi_gpio_handle_deferred_request_irqs(void)
 late_initcall_sync(acpi_gpio_handle_deferred_request_irqs);
 
 static const struct dmi_system_id gpiolib_acpi_quirks[] __initconst = {
+	{
+		/* TR10RS1_SKIP_AEI_SUS18: DSDT _E12 on INT33FC:02 pin 18 is physically OTG ID */
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel Corporation"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "BayTrail Platform"),
+			DMI_MATCH(DMI_BIOS_VERSION, "FHBYT10A.86A.0044"),
+		},
+		.driver_data = &(struct acpi_gpiolib_dmi_quirk) {
+			.ignore_interrupt = "INT33FC:02@18",
+		},
+	},
 	{
 		/*
 		 * The Minix Neo Z83-4 has a micro-USB-B id-pin handler for
