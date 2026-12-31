@@ -26,6 +26,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
+#include <linux/regulator/consumer.h>
 
 #include <linux/mmc/host.h>
 #include <linux/mmc/pm.h>
@@ -843,6 +844,34 @@ static int sdhci_acpi_probe(struct platform_device *pdev)
 	if (sdhci_acpi_byt_defer(dev))
 		return -EPROBE_DEFER;
 
+#if IS_ENABLED(CONFIG_REGULATOR)
+	/*
+	 * TR10RS1_SD_REG_DEFER: 80860F14:01 (MicroSD) probes ~80ms before
+	 * axp288_pmic_acpi registers DLDO2 (vmmc) and GPIO1LDO (vqmmc).
+	 * Defer until both rails are registered so mmc_regulator_get_supply()
+	 * binds them cleanly (also guarantees eMMC=mmcblk0, MicroSD=mmcblk1).
+	 */
+	if (acpi_dev_hid_uid_match(device, "80860F14", "3") &&
+	    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		struct regulator *vmmc, *vqmmc;
+
+		vmmc = regulator_get_optional(dev, "vmmc");
+		if (IS_ERR(vmmc)) {
+			if (PTR_ERR(vmmc) == -ENODEV)
+				return -EPROBE_DEFER;
+		} else {
+			regulator_put(vmmc);
+		}
+		vqmmc = regulator_get_optional(dev, "vqmmc");
+		if (IS_ERR(vqmmc)) {
+			if (PTR_ERR(vqmmc) == -ENODEV)
+				return -EPROBE_DEFER;
+		} else {
+			regulator_put(vqmmc);
+		}
+	}
+#endif
+
 	iomem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!iomem)
 		return -ENOMEM;
@@ -926,6 +955,10 @@ static int sdhci_acpi_probe(struct platform_device *pdev)
 			c->reset_signal_volt_on_suspend = true;
 
 		if (quirks & DMI_QUIRK_SD_NO_WRITE_PROTECT)
+			host->mmc->caps2 |= MMC_CAP2_NO_WRITE_PROTECT;
+
+		if (acpi_dev_hid_uid_match(device, "80860F14", "3") &&
+		    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"))
 			host->mmc->caps2 |= MMC_CAP2_NO_WRITE_PROTECT;
 	}
 

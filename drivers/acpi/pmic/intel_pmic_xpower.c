@@ -6,9 +6,12 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/dmi.h>
 #include <linux/init.h>
 #include <linux/mfd/axp20x.h>
 #include <linux/regmap.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/machine.h>
 #include <linux/platform_device.h>
 #include <asm/iosf_mbi.h>
 #include "intel_pmic.h"
@@ -334,6 +337,208 @@ static acpi_status intel_xpower_pmic_gpio_handler(u32 function,
 	return AE_OK;
 }
 
+#if IS_ENABLED(CONFIG_REGULATOR)
+/*
+ * TR10RS1_AXP288_SD_REGULATORS:
+ * On Canaima / ECS TR10RS1 (Bay Trail + AXP288), the MicroSD controller
+ * (80860F14:01) requires AXP288 DLDO2 (0x16 / 0x12 bit 4) as vmmc and
+ * AXP288 GPIO1LDO (0x93 / 0x92 0x03=ON, 0x04=OFF) as vqmmc (3.3V / 1.8V).
+ * All I2C accesses are wrapped in iosf_mbi_block_punit_i2c_access() to stay
+ * 100% safe on the shared Bay Trail P-Unit I2C bus.
+ */
+static int tr10rs1_axp288_reg_enable(struct regulator_dev *rdev)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	const struct regulator_desc *desc = rdev->desc;
+	int ret;
+
+	ret = iosf_mbi_block_punit_i2c_access();
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(regmap, desc->enable_reg, desc->enable_mask,
+				 desc->enable_val);
+	iosf_mbi_unblock_punit_i2c_access();
+	return ret;
+}
+
+static int tr10rs1_axp288_reg_disable(struct regulator_dev *rdev)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	const struct regulator_desc *desc = rdev->desc;
+	int ret;
+
+	ret = iosf_mbi_block_punit_i2c_access();
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(regmap, desc->enable_reg, desc->enable_mask,
+				 desc->disable_val);
+	iosf_mbi_unblock_punit_i2c_access();
+	return ret;
+}
+
+static int tr10rs1_axp288_reg_is_enabled(struct regulator_dev *rdev)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	const struct regulator_desc *desc = rdev->desc;
+	unsigned int val;
+	int ret;
+
+	ret = iosf_mbi_block_punit_i2c_access();
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, desc->enable_reg, &val);
+	iosf_mbi_unblock_punit_i2c_access();
+	if (ret)
+		return ret;
+	return (val & desc->enable_mask) == desc->enable_val;
+}
+
+static int tr10rs1_axp288_reg_set_voltage_sel(struct regulator_dev *rdev,
+					      unsigned int sel)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	const struct regulator_desc *desc = rdev->desc;
+	int ret;
+
+	ret = iosf_mbi_block_punit_i2c_access();
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(regmap, desc->vsel_reg, desc->vsel_mask, sel);
+	iosf_mbi_unblock_punit_i2c_access();
+	return ret;
+}
+
+static int tr10rs1_axp288_reg_get_voltage_sel(struct regulator_dev *rdev)
+{
+	struct regmap *regmap = rdev_get_regmap(rdev);
+	const struct regulator_desc *desc = rdev->desc;
+	unsigned int val;
+	int ret;
+
+	ret = iosf_mbi_block_punit_i2c_access();
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, desc->vsel_reg, &val);
+	iosf_mbi_unblock_punit_i2c_access();
+	if (ret)
+		return ret;
+	val &= desc->vsel_mask;
+	if (val >= desc->n_voltages)
+		val = desc->n_voltages - 1;
+	return val;
+}
+
+static const struct regulator_ops tr10rs1_axp288_reg_ops = {
+	.list_voltage		= regulator_list_voltage_linear,
+	.map_voltage		= regulator_map_voltage_linear,
+	.set_voltage_sel	= tr10rs1_axp288_reg_set_voltage_sel,
+	.get_voltage_sel	= tr10rs1_axp288_reg_get_voltage_sel,
+	.enable			= tr10rs1_axp288_reg_enable,
+	.disable		= tr10rs1_axp288_reg_disable,
+	.is_enabled		= tr10rs1_axp288_reg_is_enabled,
+};
+
+static struct regulator_consumer_supply tr10rs1_dldo2_supplies[] = {
+	REGULATOR_SUPPLY("vmmc", "80860F14:01"),
+};
+
+static struct regulator_consumer_supply tr10rs1_gpio1ldo_supplies[] = {
+	REGULATOR_SUPPLY("vqmmc", "80860F14:01"),
+};
+
+static const struct regulator_init_data tr10rs1_dldo2_init = {
+	.constraints = {
+		.name = "axp288-dldo2",
+		.min_uV = 1800000,
+		.max_uV = 3300000,
+		.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE |
+				  REGULATOR_CHANGE_STATUS,
+	},
+	.num_consumer_supplies = ARRAY_SIZE(tr10rs1_dldo2_supplies),
+	.consumer_supplies = tr10rs1_dldo2_supplies,
+};
+
+static const struct regulator_init_data tr10rs1_gpio1ldo_init = {
+	.constraints = {
+		.name = "axp288-gpio1ldo",
+		.min_uV = 1800000,
+		.max_uV = 3300000,
+		.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE |
+				  REGULATOR_CHANGE_STATUS,
+	},
+	.num_consumer_supplies = ARRAY_SIZE(tr10rs1_gpio1ldo_supplies),
+	.consumer_supplies = tr10rs1_gpio1ldo_supplies,
+};
+
+static const struct regulator_desc tr10rs1_sd_reg_descs[] = {
+	{
+		.name		= "axp288-dldo2",
+		.id		= 0,
+		.type		= REGULATOR_VOLTAGE,
+		.ops		= &tr10rs1_axp288_reg_ops,
+		.min_uV		= 700000,
+		.uV_step	= 100000,
+		.n_voltages	= 27,
+		.vsel_reg	= 0x16,
+		.vsel_mask	= 0x1f,
+		.enable_reg	= 0x12,
+		.enable_mask	= BIT(4),
+		.enable_val	= BIT(4),
+		.disable_val	= 0,
+		.enable_time	= 2000,
+	}, {
+		.name		= "axp288-gpio1ldo",
+		.id		= 1,
+		.type		= REGULATOR_VOLTAGE,
+		.ops		= &tr10rs1_axp288_reg_ops,
+		.min_uV		= 700000,
+		.uV_step	= 100000,
+		.n_voltages	= 27,
+		.vsel_reg	= 0x93,
+		.vsel_mask	= 0x1f,
+		.enable_reg	= XPOWER_GPI1_CTRL,
+		.enable_mask	= GPI1_LDO_MASK,
+		.enable_val	= GPI1_LDO_ON,
+		.disable_val	= GPI1_LDO_OFF,
+		.enable_time	= 2000,
+	},
+};
+
+static void tr10rs1_register_sd_regulators(struct device *dev,
+					   struct regmap *regmap)
+{
+	const struct regulator_init_data *inits[2] = {
+		&tr10rs1_dldo2_init,
+		&tr10rs1_gpio1ldo_init,
+	};
+	int i;
+
+	if (!dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tr10rs1_sd_reg_descs); i++) {
+		struct regulator_config cfg = {
+			.dev = dev,
+			.init_data = inits[i],
+			.regmap = regmap,
+		};
+		struct regulator_dev *rdev;
+
+		rdev = devm_regulator_register(dev, &tr10rs1_sd_reg_descs[i],
+					       &cfg);
+		if (IS_ERR(rdev))
+			dev_err(dev, "TR10RS1: failed to register %s: %ld\n",
+				tr10rs1_sd_reg_descs[i].name, PTR_ERR(rdev));
+	}
+	dev_info(dev, "TR10RS1: registered AXP288 DLDO2 (vmmc) & GPIO1LDO (vqmmc) for 80860F14:01\n");
+}
+#else
+static inline void tr10rs1_register_sd_regulators(struct device *dev,
+						  struct regmap *regmap)
+{
+}
+#endif
+
 static int intel_xpower_pmic_opregion_probe(struct platform_device *pdev)
 {
 	struct device *parent = pdev->dev.parent;
@@ -350,12 +555,16 @@ static int intel_xpower_pmic_opregion_probe(struct platform_device *pdev)
 	result = intel_pmic_install_opregion_handler(&pdev->dev,
 					ACPI_HANDLE(parent), axp20x->regmap,
 					&intel_xpower_pmic_opregion_data);
-	if (result)
+	if (result) {
 		acpi_remove_address_space_handler(ACPI_HANDLE(parent),
 						  ACPI_ADR_SPACE_GPIO,
 						  intel_xpower_pmic_gpio_handler);
+		return result;
+	}
 
-	return result;
+	tr10rs1_register_sd_regulators(&pdev->dev, axp20x->regmap);
+
+	return 0;
 }
 
 static struct platform_driver intel_xpower_pmic_opregion_driver = {
