@@ -228,6 +228,14 @@ static const struct sdhci_ops sdhci_acpi_ops_dflt = {
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
 };
 
+static const struct sdhci_ops sdhci_acpi_ops_tr10rs1_sd = {
+	.set_clock = sdhci_set_clock,
+	.set_power = sdhci_set_power_and_bus_voltage,
+	.set_bus_width = sdhci_set_bus_width,
+	.reset = sdhci_reset,
+	.set_uhs_signaling = sdhci_set_uhs_signaling,
+};
+
 static const struct sdhci_ops sdhci_acpi_ops_int = {
 	.set_clock = sdhci_set_clock,
 	.set_bus_width = sdhci_set_bus_width,
@@ -958,8 +966,11 @@ static int sdhci_acpi_probe(struct platform_device *pdev)
 			host->mmc->caps2 |= MMC_CAP2_NO_WRITE_PROTECT;
 
 		if (acpi_dev_hid_uid_match(device, "80860F14", "3") &&
-		    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64"))
+		    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+			host->ops = &sdhci_acpi_ops_tr10rs1_sd;
+			host->quirks |= SDHCI_QUIRK_DELAY_AFTER_POWER;
 			host->mmc->caps2 |= MMC_CAP2_NO_WRITE_PROTECT;
+		}
 	}
 
 	err = sdhci_setup_host(host);
