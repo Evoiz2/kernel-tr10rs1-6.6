@@ -22,6 +22,8 @@
 #include <linux/mfd/axp20x.h>
 #include <linux/extcon.h>
 #include <linux/dmi.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/machine.h>
 #include <asm/iosf_mbi.h>
 
 #define PS_STAT_VBUS_TRIGGER		BIT(0)
@@ -137,6 +139,10 @@ struct axp288_chrg_info {
 		struct notifier_block nb;
 		struct work_struct work;
 	} cable;
+
+	/* TR10RS1: DC 5V/2A barrel adapter detection (INT33FC:00 pin 2 AC_IN, pin 65 USB_CABLE_IN) */
+	struct gpio_desc *ac_in_gpio;
+	struct gpio_desc *usb_in_gpio;
 
 	int cc;
 	int cv;
@@ -614,6 +620,24 @@ static const struct dmi_system_id axp288_hp_x2_dmi_ids[] = {
 	{} /* Terminating entry */
 };
 
+static struct gpiod_lookup_table tr10rs1_charger_gpio_table = {
+	.dev_id = "axp288_charger",
+	.table = {
+		GPIO_LOOKUP("INT33FC:00", 2, "ac-in", GPIO_ACTIVE_HIGH),
+		GPIO_LOOKUP("INT33FC:00", 65, "usb-cable-in", GPIO_ACTIVE_HIGH),
+		{}
+	},
+};
+static bool tr10rs1_charger_gpio_table_added;
+
+static irqreturn_t tr10rs1_ac_usb_irq_handler(int irq, void *data)
+{
+	struct axp288_chrg_info *info = data;
+
+	schedule_work(&info->cable.work);
+	return IRQ_HANDLED;
+}
+
 static void axp288_charger_extcon_evt_worker(struct work_struct *work)
 {
 	struct axp288_chrg_info *info =
@@ -645,8 +669,16 @@ static void axp288_charger_extcon_evt_worker(struct work_struct *work)
 		dev_dbg(&info->pdev->dev, "HP X2 with Type-C, setting inlmt to 3A\n");
 		current_limit = 3000000;
 	} else if (extcon_get_state(edev, EXTCON_CHG_USB_SDP) > 0) {
-		dev_dbg(&info->pdev->dev, "USB SDP charger is connected\n");
-		current_limit = 500000;
+		if (info->ac_in_gpio && info->usb_in_gpio &&
+		    gpiod_get_value_cansleep(info->ac_in_gpio) > 0 &&
+		    gpiod_get_value_cansleep(info->usb_in_gpio) == 0) {
+			dev_info(&info->pdev->dev,
+				 "TR10RS1: 5V barrel AC adapter detected (AC_IN=1, USB=0), setting inlmt to 1500mA\n");
+			current_limit = 1500000;
+		} else {
+			dev_dbg(&info->pdev->dev, "USB SDP charger is connected\n");
+			current_limit = 500000;
+		}
 	} else if (extcon_get_state(edev, EXTCON_CHG_USB_CDP) > 0) {
 		dev_dbg(&info->pdev->dev, "USB CDP charger is connected\n");
 		current_limit = 1500000;
@@ -902,6 +934,32 @@ static int axp288_charger_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, info);
 
+	if (dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+		if (!tr10rs1_charger_gpio_table_added) {
+			gpiod_add_lookup_table(&tr10rs1_charger_gpio_table);
+			tr10rs1_charger_gpio_table_added = true;
+		}
+		info->ac_in_gpio = devm_gpiod_get_optional(dev, "ac-in", GPIOD_IN);
+		if (IS_ERR(info->ac_in_gpio)) {
+			if (PTR_ERR(info->ac_in_gpio) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: ac-in GPIO unavailable (%ld)\n",
+				 PTR_ERR(info->ac_in_gpio));
+			info->ac_in_gpio = NULL;
+		}
+		info->usb_in_gpio = devm_gpiod_get_optional(dev, "usb-cable-in", GPIOD_IN);
+		if (IS_ERR(info->usb_in_gpio)) {
+			if (PTR_ERR(info->usb_in_gpio) == -EPROBE_DEFER)
+				return -EPROBE_DEFER;
+			dev_warn(dev, "TR10RS1: usb-cable-in GPIO unavailable (%ld)\n",
+				 PTR_ERR(info->usb_in_gpio));
+			info->usb_in_gpio = NULL;
+		}
+		dev_info(dev, "TR10RS1: 5V barrel AC detector ready (ac-in=%s usb-in=%s)\n",
+			 info->ac_in_gpio ? "ok" : "none",
+			 info->usb_in_gpio ? "ok" : "none");
+	}
+
 	ret = charger_init_hw_regs(info);
 	if (ret)
 		return ret;
@@ -930,6 +988,30 @@ static int axp288_charger_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to register cable extcon notifier\n");
 		return ret;
 	}
+
+	if (info->ac_in_gpio) {
+		int ac_irq = gpiod_to_irq(info->ac_in_gpio);
+
+		if (ac_irq > 0)
+			devm_request_threaded_irq(dev, ac_irq, NULL,
+						  tr10rs1_ac_usb_irq_handler,
+						  IRQF_TRIGGER_RISING |
+						  IRQF_TRIGGER_FALLING |
+						  IRQF_ONESHOT,
+						  "tr10rs1-ac-in", info);
+	}
+	if (info->usb_in_gpio) {
+		int usb_irq = gpiod_to_irq(info->usb_in_gpio);
+
+		if (usb_irq > 0)
+			devm_request_threaded_irq(dev, usb_irq, NULL,
+						  tr10rs1_ac_usb_irq_handler,
+						  IRQF_TRIGGER_RISING |
+						  IRQF_TRIGGER_FALLING |
+						  IRQF_ONESHOT,
+						  "tr10rs1-usb-in", info);
+	}
+
 	schedule_work(&info->cable.work);
 
 	/* Register for OTG notification */
