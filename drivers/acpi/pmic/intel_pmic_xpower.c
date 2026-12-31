@@ -449,7 +449,7 @@ static struct regulator_consumer_supply tr10rs1_gpio1ldo_supplies[] = {
 static const struct regulator_init_data tr10rs1_dldo2_init = {
 	.constraints = {
 		.name = "axp288-dldo2",
-		.min_uV = 1800000,
+		.min_uV = 2900000,
 		.max_uV = 3300000,
 		.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE |
 				  REGULATOR_CHANGE_STATUS,

@@ -26,6 +26,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
+#include <linux/gpio/consumer.h>
 #include <linux/regulator/consumer.h>
 
 #include <linux/mmc/host.h>
@@ -111,6 +112,8 @@ enum {
 struct intel_host {
 	u32	dsm_fns;
 	u32	hs_caps;
+	struct gpio_desc *sd_1p8_en;
+	struct gpio_desc *sd_pwr_en;
 };
 
 static const guid_t intel_dsm_guid =
@@ -228,12 +231,75 @@ static const struct sdhci_ops sdhci_acpi_ops_dflt = {
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
 };
 
+static void tr10rs1_sdhci_set_power(struct sdhci_host *host, unsigned char mode,
+				    unsigned short vdd)
+{
+	struct sdhci_acpi_host *c = sdhci_priv(host);
+	struct intel_host *intel_host = sdhci_acpi_priv(c);
+
+	if (mode == MMC_POWER_OFF) {
+		sdhci_set_power_noreg(host, mode, vdd);
+		if (intel_host->sd_pwr_en)
+			gpiod_set_value(intel_host->sd_pwr_en, 1);
+		if (!IS_ERR(host->mmc->supply.vmmc))
+			mmc_regulator_set_ocr(host->mmc, host->mmc->supply.vmmc, 0);
+	} else {
+		if (!IS_ERR(host->mmc->supply.vmmc))
+			mmc_regulator_set_ocr(host->mmc, host->mmc->supply.vmmc, vdd);
+		if (intel_host->sd_pwr_en)
+			gpiod_set_value(intel_host->sd_pwr_en, 0);
+		sdhci_set_power_noreg(host, mode, vdd);
+	}
+}
+
+static void tr10rs1_sdhci_reset(struct sdhci_host *host, u8 mask)
+{
+	struct sdhci_acpi_host *c = sdhci_priv(host);
+	struct intel_host *intel_host = sdhci_acpi_priv(c);
+
+	sdhci_reset(host, mask);
+
+	if ((mask & SDHCI_RESET_ALL) &&
+	    (host->mmc->ios.power_mode == MMC_POWER_OFF ||
+	     host->mmc->ios.power_mode == MMC_POWER_UNDEFINED)) {
+		if (intel_host->sd_1p8_en)
+			gpiod_set_value(intel_host->sd_1p8_en, 0);
+		if (intel_host->sd_pwr_en)
+			gpiod_set_value(intel_host->sd_pwr_en, 1);
+	}
+}
+
+static void tr10rs1_sdhci_voltage_switch(struct sdhci_host *host)
+{
+	struct sdhci_acpi_host *c = sdhci_priv(host);
+	struct intel_host *intel_host = sdhci_acpi_priv(c);
+
+	if (intel_host->sd_1p8_en)
+		gpiod_set_value(intel_host->sd_1p8_en, 1);
+	usleep_range(5000, 5500);
+}
+
+static int tr10rs1_start_signal_voltage_switch(struct mmc_host *mmc,
+					       struct mmc_ios *ios)
+{
+	struct device *dev = mmc_dev(mmc);
+	struct sdhci_acpi_host *c = dev_get_drvdata(dev);
+	struct intel_host *intel_host = sdhci_acpi_priv(c);
+
+	if (ios->signal_voltage == MMC_SIGNAL_VOLTAGE_330 &&
+	    intel_host->sd_1p8_en)
+		gpiod_set_value(intel_host->sd_1p8_en, 0);
+
+	return intel_start_signal_voltage_switch(mmc, ios);
+}
+
 static const struct sdhci_ops sdhci_acpi_ops_tr10rs1_sd = {
 	.set_clock = sdhci_set_clock,
-	.set_power = sdhci_set_power_and_bus_voltage,
+	.set_power = tr10rs1_sdhci_set_power,
 	.set_bus_width = sdhci_set_bus_width,
-	.reset = sdhci_reset,
+	.reset = tr10rs1_sdhci_reset,
 	.set_uhs_signaling = sdhci_set_uhs_signaling,
+	.voltage_switch = tr10rs1_sdhci_voltage_switch,
 };
 
 static const struct sdhci_ops sdhci_acpi_ops_int = {
@@ -967,9 +1033,34 @@ static int sdhci_acpi_probe(struct platform_device *pdev)
 
 		if (acpi_dev_hid_uid_match(device, "80860F14", "3") &&
 		    dmi_match(DMI_BIOS_VERSION, "FHBYT10A.86A.0044 X64")) {
+			struct intel_host *intel_host = sdhci_acpi_priv(c);
+
+			intel_host->sd_1p8_en = devm_gpiod_get_index_optional(
+				dev, NULL, 2, GPIOD_OUT_LOW);
+			if (IS_ERR(intel_host->sd_1p8_en)) {
+				err = PTR_ERR(intel_host->sd_1p8_en);
+				goto err_free;
+			}
+			intel_host->sd_pwr_en = devm_gpiod_get_index_optional(
+				dev, NULL, 3, GPIOD_OUT_HIGH);
+			if (IS_ERR(intel_host->sd_pwr_en)) {
+				err = PTR_ERR(intel_host->sd_pwr_en);
+				goto err_free;
+			}
+
 			host->ops = &sdhci_acpi_ops_tr10rs1_sd;
-			host->quirks |= SDHCI_QUIRK_DELAY_AFTER_POWER;
+			host->mmc_host_ops.start_signal_voltage_switch =
+				tr10rs1_start_signal_voltage_switch;
+			host->ocr_avail_sd = MMC_VDD_29_30 | MMC_VDD_30_31 |
+					     MMC_VDD_32_33 | MMC_VDD_33_34;
+			host->quirks |= SDHCI_QUIRK_DELAY_AFTER_POWER |
+					SDHCI_QUIRK_BROKEN_TIMEOUT_VAL;
+			host->quirks2 |= SDHCI_QUIRK2_PRESET_VALUE_BROKEN;
 			host->mmc->caps2 |= MMC_CAP2_NO_WRITE_PROTECT;
+
+			dev_info(dev, "TR10RS1 MicroSD: sd_1p8_en=%s sd_pwr_en=%s\n",
+				 intel_host->sd_1p8_en ? "ok" : "none",
+				 intel_host->sd_pwr_en ? "ok" : "none");
 		}
 	}
 
